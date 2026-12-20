@@ -252,9 +252,21 @@ describe("Agent Readiness & Ora Audit Fixes", () => {
   // 11. Metadata completeness
   // =========================================================================
   describe("11. Metadata Completeness", () => {
-    it("declares canonical, og:image, og:type, and html lang", () => {
+    it("declares metadataBase on root layout, canonical on homepage, og:image, og:type, and html lang", () => {
       const layoutContent = fs.readFileSync(path.join(process.cwd(), "src/app/layout.tsx"), "utf-8");
-      assert.ok(layoutContent.includes('canonical: "https://chem-verse-vn.vercel.app"'), "Canonical URL must be configured");
+      const homeContent = fs.readFileSync(path.join(process.cwd(), "src/app/page.tsx"), "utf-8");
+      assert.ok(
+        layoutContent.includes('metadataBase: new URL("https://chem-verse-vn.vercel.app")'),
+        "Root layout must configure metadataBase"
+      );
+      assert.ok(
+        !/\balternates\s*:\s*\{[\s\S]*?\bcanonical\b/.test(layoutContent),
+        "Root layout must not declare alternates.canonical (PM-001)"
+      );
+      assert.ok(
+        homeContent.includes('canonical: "/"'),
+        "Homepage must declare alternates.canonical '/'"
+      );
       assert.ok(layoutContent.includes('type: "website"'), "og:type must be set to 'website'");
       assert.ok(
         fs.existsSync(path.join(process.cwd(), "src/app/opengraph-image.tsx")),

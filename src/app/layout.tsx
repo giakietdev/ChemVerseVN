@@ -51,9 +51,6 @@ export const metadata: Metadata = {
     "Model Context Protocol",
     "MCP",
   ],
-  alternates: {
-    canonical: "https://chem-verse-vn.vercel.app",
-  },
   openGraph: {
     title: "ChemVerse VN — Học & Luyện Thi Hóa Học THPT 2025",
     description:

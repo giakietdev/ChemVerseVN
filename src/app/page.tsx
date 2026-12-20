@@ -1,4 +1,5 @@
 import React from "react";
+import type { Metadata } from "next";
 import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { PeriodicElementCard } from "@/components/chem/PeriodicElementCard";
@@ -11,6 +12,12 @@ import { RevealSection, StaggerGrid, StaggerItem } from "@/components/motion/Scr
 import { ArrowRight } from "lucide-react";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = {
+  alternates: {
+    canonical: "/",
+  },
+};
 
 interface IupacTerm {
   symbol: string;
