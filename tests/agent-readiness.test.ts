@@ -264,8 +264,16 @@ describe("Agent Readiness & Ora Audit Fixes", () => {
         "Root layout must not declare alternates.canonical (PM-001)"
       );
       assert.ok(
+        !/\bopenGraph\s*:\s*\{[^}]*\burl\s*:/.test(layoutContent),
+        "Root layout must not declare openGraph.url (PM-001)"
+      );
+      assert.ok(
         homeContent.includes('canonical: "/"'),
         "Homepage must declare alternates.canonical '/'"
+      );
+      assert.ok(
+        homeContent.includes('url: "/"'),
+        "Homepage must declare openGraph.url '/'"
       );
       assert.ok(layoutContent.includes('type: "website"'), "og:type must be set to 'website'");
       assert.ok(

@@ -55,7 +55,6 @@ export const metadata: Metadata = {
     title: "ChemVerse VN — Học & Luyện Thi Hóa Học THPT 2025",
     description:
       "Học Hóa học THPT (10, 11, 12) chuẩn GDPT 2018: phòng lab ảo 3D, bảng tuần hoàn IUPAC, luyện đề 2025 & Gia sư AI.",
-    url: "https://chem-verse-vn.vercel.app",
     siteName: "ChemVerse VN",
     locale: "vi_VN",
     type: "website",
