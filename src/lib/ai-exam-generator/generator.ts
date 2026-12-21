@@ -1,6 +1,6 @@
-import { GoogleGenAI } from "@google/genai";
+import type { GoogleGenAI } from "@google/genai";
 import { TextbookSeries } from "@prisma/client";
-import { GEMINI_CANDIDATE_MODELS, raceWithTimeout } from "@/lib/gemini";
+import { GEMINI_CANDIDATE_MODELS, getGeminiClient, raceWithTimeout } from "@/lib/gemini";
 import { logStructuredEvent } from "@/lib/observability";
 import {
   ExamGenerationOptions,
@@ -16,12 +16,6 @@ import {
 } from "./parsing-validation";
 import { AI_EXAM_SYSTEM_PROMPT, buildExamGenerationPrompt } from "./prompts";
 import { fetchDbTopicGroundingContext, saveExamToPrismaDatabase } from "./persistence";
-
-function getGenAI(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.trim() === "") return null;
-  return new GoogleGenAI({ apiKey });
-}
 
 function normalizeStemKey(stem: string): string {
   return stem.trim().toLowerCase().replace(/\s+/g, " ");
@@ -202,7 +196,7 @@ export async function generateExamWithAI(
     description ||
     `Đề thi cấu trúc ma trận 2025 gồm ${part1Count} câu Trắc nghiệm 4 lựa chọn, ${part2Count} câu Đúng/Sai chùm 4 mệnh đề và ${part3Count} câu Điền số trả lời ngắn. Danh pháp chuẩn IUPAC GDPT 2018.`;
 
-  const client = getGenAI();
+  const client = getGeminiClient();
   let aiGeneratedQuestions: GeneratedQuestion[] | null = null;
   let aiModelUsed: string | undefined;
   let warningMessage: string | undefined;

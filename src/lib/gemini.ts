@@ -66,7 +66,13 @@ export function getGeminiClient(): GoogleGenAI | null {
   if (!apiKey || apiKey.trim() === "") {
     return null;
   }
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: 10_000,
+      retryOptions: { attempts: 1 },
+    },
+  });
 }
 
 export const SCIENTIST_PERSONAS = {
