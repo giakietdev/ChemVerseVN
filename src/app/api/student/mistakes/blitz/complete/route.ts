@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuthenticatedApi } from "@/lib/session-guard";
 import { apiErrorResponse } from "@/lib/api-error";
+import { hasActiveExamSessionForUser } from "@/lib/active-exam-lock";
 import {
   completeMistakeBlitzSession,
   MistakeServiceError,
@@ -16,6 +17,18 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    if (auth.user.role === "STUDENT" && (await hasActiveExamSessionForUser(auth.user.id))) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "MISTAKES_BLOCKED_DURING_EXAM",
+          error:
+            "Kho lỗi sai và chế độ Gỡ Mìn tạm khóa trong thời gian bạn đang làm bài kiểm tra.",
+        },
+        { status: 403 }
+      );
+    }
+
     const body = (await req.json()) as {
       sessionId?: unknown;
       results?: unknown;

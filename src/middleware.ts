@@ -47,6 +47,7 @@ const KNOWN_STATIC_ROUTES = new Set([
   "/student/dashboard",
   "/student/learn",
   "/student/exams",
+  "/student/mistakes",
   "/student/virtual-lab",
   "/student/reaction-chains",
   "/student/molecular-3d",

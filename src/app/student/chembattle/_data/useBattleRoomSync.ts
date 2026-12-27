@@ -40,7 +40,13 @@ interface UseBattleRoomSyncOptions {
     initialQuestion?: PublicBattleQuestion | null;
     initialTimeLeft?: number;
   }) => void;
-  endGame: (overrideStats?: { pHp: number; bHp: number; pScore: number; bScore: number }) => void;
+  endGame: (overrideStats?: {
+    pHp: number;
+    bHp: number;
+    pScore: number;
+    bScore: number;
+    roomCode?: string;
+  }) => void;
 }
 
 export function resolveRoomPlayers(room: BattleRoomPayload, isHost: boolean) {
@@ -174,6 +180,7 @@ export function useBattleRoomSync(opts: UseBattleRoomSyncOptions) {
           bHp: opp?.hp ?? botHpRef.current,
           pScore: me?.score ?? playerScoreRef.current,
           bScore: opp?.score ?? botScoreRef.current,
+          roomCode: room.code,
         });
       }
     },
@@ -359,7 +366,13 @@ export function useBattleRoomSync(opts: UseBattleRoomSyncOptions) {
           setBotHp(finalBHp);
           setPlayerScore(finalPScore);
           setBotScore(finalBScore);
-          endGame({ pHp: finalPHp, bHp: finalBHp, pScore: finalPScore, bScore: finalBScore });
+          endGame({
+            pHp: finalPHp,
+            bHp: finalBHp,
+            pScore: finalPScore,
+            bScore: finalBScore,
+            roomCode: json.room.code,
+          });
           return;
         }
         if (json.code === "MATCH_NOT_EXPIRED" && typeof json.remainingMs === "number") {
@@ -369,7 +382,13 @@ export function useBattleRoomSync(opts: UseBattleRoomSyncOptions) {
       } catch {
         onFallbackLog("⚠️ Mất kết nối khi chốt điểm hết giờ, dùng trạng thái cục bộ.");
       }
-      endGame();
+      endGame({
+        pHp: playerHpRef.current,
+        bHp: botHpRef.current,
+        pScore: playerScoreRef.current,
+        bScore: botScoreRef.current,
+        roomCode: roomCodeRef.current,
+      });
     },
     [
       botHpRef,

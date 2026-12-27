@@ -1,5 +1,9 @@
 import { prisma } from "@/lib/prisma";
 import { gradeFullExam, type QuestionGradingInput } from "@/lib/exam-grading";
+import {
+  getHiddenAnswerExamIdsForStudent,
+  resolveBlockedAnswerExamIds,
+} from "@/lib/exam-answer-visibility";
 
 export type TopicMasteryStatus = "UNSTARTED" | "WEAK" | "DEVELOPING" | "MASTERED";
 
@@ -255,88 +259,108 @@ export function computeTopicMasteryFromData(params: {
  * Tải dữ liệu bằng đúng 4 truy vấn song song (0 N+1) để dựng bản đồ 13 chuyên đề.
  */
 export async function computeStudentTopicMastery(userId: string): Promise<TopicMasteryResult> {
-  const [topics, lessonProgressRows, submissions, activeMistakeGroups] = await Promise.all([
-    prisma.topic.findMany({
-      orderBy: [{ orderIndex: "asc" }, { grade: "asc" }],
-      select: {
-        id: true,
-        code: true,
-        elementSymbol: true,
-        atomicNumber: true,
-        title: true,
-        grade: true,
-        textbookSeries: true,
-        colorAccent: true,
-        orderIndex: true,
-        lessons: {
-          orderBy: { orderIndex: "asc" },
-          select: {
-            id: true,
-            slug: true,
-            title: true,
+  const [topics, lessonProgressRows, submissions, hiddenExamIds, activeMistakeRows] =
+    await Promise.all([
+      prisma.topic.findMany({
+        orderBy: [{ orderIndex: "asc" }, { grade: "asc" }],
+        select: {
+          id: true,
+          code: true,
+          elementSymbol: true,
+          atomicNumber: true,
+          title: true,
+          grade: true,
+          textbookSeries: true,
+          colorAccent: true,
+          orderIndex: true,
+          lessons: {
+            orderBy: { orderIndex: "asc" },
+            select: {
+              id: true,
+              slug: true,
+              title: true,
+            },
           },
         },
-      },
-    }),
-    prisma.lessonProgress.findMany({
-      where: { userId },
-      select: { lessonId: true },
-    }),
-    prisma.examSubmission.findMany({
-      where: { userId },
-      orderBy: { submittedAt: "desc" },
-      take: 50,
-      select: {
-        id: true,
-        examId: true,
-        answersJson: true,
-        exam: {
-          select: {
-            questions: {
-              select: {
-                id: true,
-                topicId: true,
-                partNumber: true,
-                orderIndex: true,
-                type: true,
-                cognitiveLevel: true,
-                stem: true,
-                correctOption: true,
-                statementsJson: true,
-                shortAnswerValue: true,
-                shortAnswerTolerance: true,
-                shortAnswerUnit: true,
-                explanation: true,
-                conservationMethod: true,
-                commonMisconception: true,
+      }),
+      prisma.lessonProgress.findMany({
+        where: { userId },
+        select: { lessonId: true },
+      }),
+      prisma.examSubmission.findMany({
+        where: { userId },
+        orderBy: { submittedAt: "desc" },
+        take: 50,
+        select: {
+          id: true,
+          examId: true,
+          answersJson: true,
+          exam: {
+            select: {
+              questions: {
+                select: {
+                  id: true,
+                  topicId: true,
+                  partNumber: true,
+                  orderIndex: true,
+                  type: true,
+                  cognitiveLevel: true,
+                  stem: true,
+                  correctOption: true,
+                  statementsJson: true,
+                  shortAnswerValue: true,
+                  shortAnswerTolerance: true,
+                  shortAnswerUnit: true,
+                  explanation: true,
+                  conservationMethod: true,
+                  commonMisconception: true,
+                },
               },
             },
           },
         },
-      },
-    }),
-    prisma.studentMistake.groupBy({
-      by: ["topicId"],
-      where: {
-        userId,
-        status: "ACTIVE",
-        topicId: { not: null },
-      },
-      _count: { _all: true },
-    }),
-  ]);
+      }),
+      getHiddenAnswerExamIdsForStudent(userId),
+      prisma.studentMistake.findMany({
+        where: {
+          userId,
+          status: "ACTIVE",
+          topicId: { not: null },
+        },
+        select: {
+          topicId: true,
+          examId: true,
+        },
+      }),
+    ]);
+
+  const candidateExamIds = [
+    ...submissions.map((s) => s.examId),
+    ...activeMistakeRows
+      .map((row) => row.examId)
+      .filter((id): id is string => Boolean(id)),
+  ];
+  const blockedExamIds = await resolveBlockedAnswerExamIds(userId, candidateExamIds);
+  for (const hiddenId of hiddenExamIds) {
+    blockedExamIds.add(hiddenId);
+  }
+
+  const safeSubmissions = submissions.filter((s) => !blockedExamIds.has(s.examId));
 
   const activeMistakeCountByTopicId = new Map<string, number>();
-  for (const row of activeMistakeGroups) {
-    if (row.topicId) {
-      activeMistakeCountByTopicId.set(row.topicId, row._count._all);
-    }
+  for (const row of activeMistakeRows) {
+    if (!row.topicId) continue;
+    if (row.examId && blockedExamIds.has(row.examId)) continue;
+    activeMistakeCountByTopicId.set(
+      row.topicId,
+      (activeMistakeCountByTopicId.get(row.topicId) ?? 0) + 1
+    );
   }
 
   return computeTopicMasteryFromData({
     topics,
     completedLessonIds: lessonProgressRows.map((r) => r.lessonId),
-    submissions,
+    submissions: safeSubmissions,
     activeMistakeCountByTopicId,
   });
 }

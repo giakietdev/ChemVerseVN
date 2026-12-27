@@ -6,6 +6,11 @@ import { NextRequest } from "next/server";
 import { prisma } from "../src/lib/prisma";
 import { SESSION_COOKIE_NAME, signChemSessionToken } from "../src/lib/auth";
 import { getVietnamDateKey } from "../src/lib/gamification";
+import { signSoloBattleToken } from "../src/lib/gamification-server";
+import {
+  redisSetJsonNx,
+  resetRedisCasFallbackStoreForTests,
+} from "../src/lib/redis-cas";
 import { GET as getGamification } from "../src/app/api/student/gamification/route";
 import { POST as postQuest } from "../src/app/api/student/gamification/quest/route";
 import { POST as postBattleXp } from "../src/app/api/student/gamification/battle-xp/route";
@@ -443,20 +448,27 @@ test("Milestone 2 Gamification APIs — quest idempotency, battle-xp anti-tamper
   assert.equal(questDupJson.alreadyDone, true);
   assert.equal(questDupJson.snapshot.xp, 80);
 
-  // 3. Battle XP anti-tamper (ignores client xp field, computes server-side, enforces 120/match & 300/day cap)
+  // 3. Battle XP anti-tamper (rejects forged unsigned matchId, caps Solo at 60 XP, verifies PvP from Redis, enforces 120/match & 300/day cap)
+  resetRedisCasFallbackStoreForTests();
+  t.after(() => resetRedisCasFallbackStoreForTests());
+
   const badBattleRes = await postBattleXp(
     await buildAuthedRequest("http://localhost/api/student/gamification/battle-xp", student, {
       method: "POST",
-      body: { matchId: "", correctCount: -1, maxCombo: 0 },
+      body: { matchId: "forged-unsigned-match-1", correctCount: 6, maxCombo: 4 },
     })
   );
   assert.equal(badBattleRes.status, 400);
+  assert.equal((await badBattleRes.json()).code, "INVALID_BATTLE_SESSION");
 
+  // Solo signed matchToken (>= 8s elapsed) -> server ignores client xp and caps solo at 60 XP
+  const soloIssuedAt = new Date(Date.now() - 15_000);
+  const soloToken1 = signSoloBattleToken(student.id, soloIssuedAt);
   const tamperBattleRes = await postBattleXp(
     await buildAuthedRequest("http://localhost/api/student/gamification/battle-xp", student, {
       method: "POST",
       body: {
-        matchId: "solo-match-1",
+        matchToken: soloToken1,
         correctCount: 6,
         maxCombo: 4,
         xp: 999999,
@@ -467,43 +479,73 @@ test("Milestone 2 Gamification APIs — quest idempotency, battle-xp anti-tamper
   assert.equal(tamperBattleRes.status, 200);
   const tamperBattleJson = await tamperBattleRes.json();
   assert.equal(tamperBattleJson.ok, true);
-  assert.equal(tamperBattleJson.awarded, 80); // 6*10 + 4*5 = 80 (client xp ignored)
+  assert.equal(tamperBattleJson.awarded, 60); // Solo capped at 60 XP/match (client xp ignored)
   assert.equal(tamperBattleJson.alreadyAwarded, false);
   assert.equal(tamperBattleJson.cappedOut, false);
-  assert.equal(tamperBattleJson.snapshot.xp, 160);
+  assert.equal(tamperBattleJson.snapshot.xp, 140); // 80 quest + 60 solo
 
-  // Duplicate matchId -> idempotent 0 XP
+  // Duplicate soloToken1 -> idempotent 0 XP
   const dupBattleRes = await postBattleXp(
     await buildAuthedRequest("http://localhost/api/student/gamification/battle-xp", student, {
       method: "POST",
-      body: { matchId: "solo-match-1", correctCount: 6, maxCombo: 4 },
+      body: { matchToken: soloToken1, correctCount: 6, maxCombo: 4 },
     })
   );
   const dupBattleJson = await dupBattleRes.json();
   assert.equal(dupBattleJson.awarded, 0);
   assert.equal(dupBattleJson.alreadyAwarded, true);
 
-  // Match 2: extreme stats clamped to 120 XP (daily total 80 + 120 = 200)
+  // PvP Match 2 & 3 backed by Redis BattleRoom -> 120 XP each (daily total: 60 + 120 + 120 = 300 cap)
+  for (const roomCode of ["CBM201", "CBM202", "CBM203"]) {
+    await redisSetJsonNx(
+      `chemverse:chembattle:room:${roomCode}`,
+      {
+        code: roomCode,
+        hostId: student.id,
+        seed: 12345,
+        version: 4,
+        status: "finished",
+        createdAt: Date.now() - 60_000,
+        startedAt: Date.now() - 50_000,
+        durationSeconds: 60,
+        winnerId: student.id,
+        players: {
+          [student.id]: {
+            id: student.id,
+            name: student.fullName,
+            avatar: "🧪",
+            hp: 100,
+            score: 1200, // 12 correct -> 120 XP max
+            combo: 5,
+            currentQIndex: 12,
+            ready: true,
+            lastActive: Date.now(),
+          },
+        },
+      },
+      600
+    );
+  }
+
   const match2Json = await (
     await postBattleXp(
       await buildAuthedRequest("http://localhost/api/student/gamification/battle-xp", student, {
         method: "POST",
-        body: { matchId: "solo-match-2", correctCount: 99, maxCombo: 99 },
+        body: { roomCode: "CBM201", correctCount: 0, maxCombo: 0 }, // client stats ignored
       })
     )
   ).json();
   assert.equal(match2Json.awarded, 120);
 
-  // Match 3: clamped to remaining daily cap 100 XP (daily total 300)
   const match3Json = await (
     await postBattleXp(
       await buildAuthedRequest("http://localhost/api/student/gamification/battle-xp", student, {
         method: "POST",
-        body: { matchId: "solo-match-3", correctCount: 20, maxCombo: 10 },
+        body: { roomCode: "CBM202" },
       })
     )
   ).json();
-  assert.equal(match3Json.awarded, 100);
+  assert.equal(match3Json.awarded, 120);
   assert.equal(match3Json.cappedOut, false);
 
   // Match 4: capped out -> 0 XP
@@ -511,7 +553,7 @@ test("Milestone 2 Gamification APIs — quest idempotency, battle-xp anti-tamper
     await postBattleXp(
       await buildAuthedRequest("http://localhost/api/student/gamification/battle-xp", student, {
         method: "POST",
-        body: { matchId: "solo-match-4", correctCount: 10, maxCombo: 5 },
+        body: { roomCode: "CBM203" },
       })
     )
   ).json();
@@ -661,7 +703,7 @@ test("GET /api/student/lessons/[slug] filters MULTIPLE_CHOICE questions and retu
   assert.equal(jsonDone.isCompleted, true);
 });
 
-test("POST /api/student/exams/[id]/submit awards XP on valid submit, skips DISQUALIFIED, and is non-fatal on XP errors", async (t) => {
+test("POST /api/student/exams/[id]/submit awards XP on valid submit, skips DISQUALIFIED, and is non-fatal on XP errors", async () => {
   const student: MockUserRecord = {
     id: "stu-exam-1",
     email: "exam.stu@gmail.com",
@@ -712,6 +754,23 @@ test("POST /api/student/exams/[id]/submit awards XP on valid submit, skips DISQU
     });
     let subSeq = 1;
     const now = new Date();
+    const startedAt = new Date(now.getTime() - 60_000);
+    const expiresAt = new Date(now.getTime() + 49 * 60_000);
+    const activeAttempt = {
+      id: "att-m2-1",
+      examId: mockExam.id,
+      userId: student.id,
+      classroomId: null,
+      assignmentId: null,
+      status: "IN_PROGRESS",
+      shuffleSeed: null,
+      shuffleQuestions: false,
+      shuffleOptions: false,
+      startedAt,
+      expiresAt,
+      submittedAt: null,
+      submissionId: null,
+    };
     const examTx = {
       ...stub,
       examSubmission: {
@@ -723,8 +782,10 @@ test("POST /api/student/exams/[id]/submit awards XP on valid submit, skips DISQU
         }),
       },
       examAttempt: {
-        findFirst: async () => null,
-        update: async () => null,
+        findFirst: async () => ({ ...activeAttempt }),
+        count: async () => 0,
+        update: async () => ({ ...activeAttempt, status: "SUBMITTED" }),
+        updateMany: async () => ({ count: 0 }),
       },
     };
 

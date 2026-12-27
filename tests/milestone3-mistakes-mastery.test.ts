@@ -12,6 +12,7 @@ import {
   completeMistakeBlitzSession,
   extractWrongMistakeEntries,
   recordExamSubmissionMistakes,
+  signBlitzSessionId,
   submitMistakeReviewResult,
 } from "../src/lib/student-mistakes";
 import {
@@ -140,7 +141,12 @@ test("extractWrongMistakeEntries & recordExamSubmissionMistakes security gates",
   assert.equal(extracted[4].lastWrongAnswer, "99");
 
   let upsertCalls = 0;
+  let bulkRawCalls = 0;
   const restore = patchPrisma({
+    $executeRaw: async () => {
+      bulkRawCalls += 1;
+      return 5;
+    },
     studentMistake: {
       upsert: async () => {
         upsertCalls += 1;
@@ -162,6 +168,7 @@ test("extractWrongMistakeEntries & recordExamSubmissionMistakes security gates",
   });
   assert.equal(resHidden.recorded, 0);
   assert.equal(upsertCalls, 0);
+  assert.equal(bulkRawCalls, 0);
 
   // Gate 2: canViewAnswers = false -> MUST NOT write
   const resNoView = await recordExamSubmissionMistakes({
@@ -175,6 +182,7 @@ test("extractWrongMistakeEntries & recordExamSubmissionMistakes security gates",
   });
   assert.equal(resNoView.recorded, 0);
   assert.equal(upsertCalls, 0);
+  assert.equal(bulkRawCalls, 0);
 
   // Gate 3: isDisqualified = true -> MUST NOT write
   const resDisq = await recordExamSubmissionMistakes({
@@ -188,8 +196,9 @@ test("extractWrongMistakeEntries & recordExamSubmissionMistakes security gates",
   });
   assert.equal(resDisq.recorded, 0);
   assert.equal(upsertCalls, 0);
+  assert.equal(bulkRawCalls, 0);
 
-  // Allowed submission -> records all 5 mistakes sequentially
+  // Allowed submission -> records all 5 mistakes in a SINGLE bulk SQL query
   const resOk = await recordExamSubmissionMistakes({
     userId: "stu-1",
     examId: "exam-1",
@@ -200,7 +209,8 @@ test("extractWrongMistakeEntries & recordExamSubmissionMistakes security gates",
     isDisqualified: false,
   });
   assert.equal(resOk.recorded, 5);
-  assert.equal(upsertCalls, 5);
+  assert.equal(bulkRawCalls, 1);
+  assert.equal(upsertCalls, 0);
 
   // Legacy stub guard when prisma.studentMistake is missing
   const restoreMissing = patchPrisma({ studentMistake: undefined });
@@ -249,6 +259,15 @@ test("submitMistakeReviewResult — 2 consecutive correct answers promote ACTIVE
   };
 
   const restore = patchPrisma({
+    exam: {
+      findMany: async () => [{ id: "exam-1", isPublished: true }],
+    },
+    classroomAssignment: {
+      findMany: async () => [],
+    },
+    examSubmission: {
+      findMany: async () => [],
+    },
     studentMistake: {
       findFirst: async () => ({ ...row }),
       update: async (args: { data: Record<string, unknown> }) => {
@@ -371,8 +390,47 @@ test("calculateMistakeBlitzXp & completeMistakeBlitzSession — server re-gradin
 
   const allDbQuestions = [...publicQuestions, hiddenDeptQuestion];
 
+  const studentMistakeDelegate = {
+    findMany: async () => Array.from(mistakes.values()),
+    update: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+      for (const m of mistakes.values()) {
+        if (m.id === args.where.id) {
+          if (typeof args.data.consecutiveRight === "number") m.consecutiveRight = args.data.consecutiveRight;
+          if (typeof args.data.status === "string") m.status = args.data.status;
+          return m;
+        }
+      }
+      return null;
+    },
+    upsert: async (args: {
+      where: { userId_questionId_subKey: { userId: string; questionId: string; subKey: string } };
+    }) => {
+      const w = args.where.userId_questionId_subKey;
+      const k = `${w.questionId}:${w.subKey}`;
+      const existing = mistakes.get(k);
+      if (existing) {
+        existing.wrongCount += 1;
+        existing.consecutiveRight = 0;
+        existing.status = "ACTIVE";
+        return existing;
+      }
+      const created = {
+        id: `m-new-${mistakes.size + 1}`,
+        userId: w.userId,
+        questionId: w.questionId,
+        subKey: w.subKey,
+        consecutiveRight: 0,
+        status: "ACTIVE",
+        wrongCount: 1,
+      };
+      mistakes.set(k, created);
+      return created;
+    },
+  };
+
   const txStub = {
     $executeRaw: async () => 1,
+    studentMistake: studentMistakeDelegate,
     xpLedger: {
       findUnique: async (args: { where: { userId_sourceKey: { userId: string; sourceKey: string } } }) =>
         ledgerMap.get(`${args.where.userId_sourceKey.userId}::${args.where.userId_sourceKey.sourceKey}`) ?? null,
@@ -413,6 +471,15 @@ test("calculateMistakeBlitzXp & completeMistakeBlitzSession — server re-gradin
   };
 
   const restore = patchPrisma({
+    exam: {
+      findMany: async (args: { where: { id: { in: string[] } } }) => {
+        const set = new Set(args.where.id.in);
+        return [
+          { id: "exam-pub", isPublished: true },
+          { id: "exam-dept-draft", isPublished: false },
+        ].filter((e) => set.has(e.id));
+      },
+    },
     question: {
       findMany: async (args: { where: { id: { in: string[] } } }) => {
         const set = new Set(args.where.id.in);
@@ -425,43 +492,7 @@ test("calculateMistakeBlitzXp & completeMistakeBlitzSession — server re-gradin
     examSubmission: {
       findMany: async () => [],
     },
-    studentMistake: {
-      findMany: async () => Array.from(mistakes.values()),
-      update: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
-        for (const m of mistakes.values()) {
-          if (m.id === args.where.id) {
-            if (typeof args.data.consecutiveRight === "number") m.consecutiveRight = args.data.consecutiveRight;
-            if (typeof args.data.status === "string") m.status = args.data.status;
-            return m;
-          }
-        }
-        return null;
-      },
-      upsert: async (args: {
-        where: { userId_questionId_subKey: { userId: string; questionId: string; subKey: string } };
-      }) => {
-        const w = args.where.userId_questionId_subKey;
-        const k = `${w.questionId}:${w.subKey}`;
-        const existing = mistakes.get(k);
-        if (existing) {
-          existing.wrongCount += 1;
-          existing.consecutiveRight = 0;
-          existing.status = "ACTIVE";
-          return existing;
-        }
-        const created = {
-          id: `m-new-${mistakes.size + 1}`,
-          userId: w.userId,
-          questionId: w.questionId,
-          subKey: w.subKey,
-          consecutiveRight: 0,
-          status: "ACTIVE",
-          wrongCount: 1,
-        };
-        mistakes.set(k, created);
-        return created;
-      },
-    },
+    studentMistake: studentMistakeDelegate,
     $transaction: async (cb: (tx: unknown) => Promise<unknown>) => cb(txStub),
   });
   t.after(restore);
@@ -483,11 +514,16 @@ test("calculateMistakeBlitzXp & completeMistakeBlitzSession — server re-gradin
     { questionId: "q-hidden-dept", subKey: "a", answer: true },
   ];
 
+  const issuedAt = new Date("2026-05-10T02:59:50Z");
   const fixedNow = new Date("2026-05-10T03:00:00Z");
+  const sess1 = signBlitzSessionId("stu-blitz", issuedAt);
+  const sess2 = signBlitzSessionId("stu-blitz", issuedAt);
+  const sess3 = signBlitzSessionId("stu-blitz", issuedAt);
+  const sess4 = signBlitzSessionId("stu-blitz", issuedAt);
 
   // Session 1: 12 verified correct -> 40 XP; q-pub-1:a promoted from consecutiveRight=1 -> MASTERED
   const s1 = await completeMistakeBlitzSession("stu-blitz", {
-    sessionId: "sess-1",
+    sessionId: sess1,
     results: perfect12,
     now: fixedNow,
   });
@@ -500,7 +536,7 @@ test("calculateMistakeBlitzXp & completeMistakeBlitzSession — server re-gradin
 
   // Duplicate sessionId -> idempotent 0 XP
   const s1Dup = await completeMistakeBlitzSession("stu-blitz", {
-    sessionId: "sess-1",
+    sessionId: sess1,
     results: perfect12,
     now: fixedNow,
   });
@@ -509,12 +545,12 @@ test("calculateMistakeBlitzXp & completeMistakeBlitzSession — server re-gradin
 
   // Session 2 (40 -> total 80) & Session 3 (40 -> total 120 cap)
   const s2 = await completeMistakeBlitzSession("stu-blitz", {
-    sessionId: "sess-2",
+    sessionId: sess2,
     results: perfect12,
     now: fixedNow,
   });
   const s3 = await completeMistakeBlitzSession("stu-blitz", {
-    sessionId: "sess-3",
+    sessionId: sess3,
     results: perfect12,
     now: fixedNow,
   });
@@ -523,7 +559,7 @@ test("calculateMistakeBlitzXp & completeMistakeBlitzSession — server re-gradin
 
   // Session 4 on same day -> cappedOut = true, 0 XP
   const s4 = await completeMistakeBlitzSession("stu-blitz", {
-    sessionId: "sess-4",
+    sessionId: sess4,
     results: perfect12,
     now: fixedNow,
   });

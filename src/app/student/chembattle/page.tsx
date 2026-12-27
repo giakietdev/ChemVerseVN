@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { calculateBattleXp } from "@/lib/gamification";
+import { calculateBattleXp, XP_REWARDS } from "@/lib/gamification";
 import {
   BATTLE_BASE_DAMAGE,
   BATTLE_BASE_SCORE,
@@ -63,6 +63,9 @@ export default function ChemBattlePage() {
   const maxComboRef = useRef(0);
   const correctCountRef = useRef(0);
   const matchIdRef = useRef<string>("");
+  const soloMatchTokenRef = useRef<string | null>(null);
+  const soloTokenPromiseRef = useRef<Promise<string | null> | null>(null);
+  const activeRoomCodeRef = useRef<string>("");
   const currentQIndexRef = useRef(0);
   const gameStateRef = useRef<BattleGameState>(gameState);
   const gameModeRef = useRef<GameMode>(gameMode);
@@ -101,7 +104,13 @@ export default function ChemBattlePage() {
   );
 
   const endGame = useCallback(
-    (overrideStats?: { pHp: number; bHp: number; pScore: number; bScore: number }) => {
+    (overrideStats?: {
+      pHp: number;
+      bHp: number;
+      pScore: number;
+      bScore: number;
+      roomCode?: string;
+    }) => {
       if (gameEndedRef.current) return;
       gameEndedRef.current = true;
       if (answerTimerRef.current) {
@@ -122,22 +131,48 @@ export default function ChemBattlePage() {
 
       const correctCount = correctCountRef.current;
       const maxCombo = maxComboRef.current;
-      const matchId = matchIdRef.current || `match-${Date.now()}`;
-      const previewXp = calculateBattleXp(correctCount, maxCombo);
+      const resolvedRoomCode =
+        overrideStats?.roomCode ||
+        (gameModeRef.current === "pvp" ? activeRoomCodeRef.current : "");
+      const isPvpMatch = Boolean(resolvedRoomCode);
+      const previewXp = isPvpMatch
+        ? calculateBattleXp(correctCount, maxCombo)
+        : Math.min(XP_REWARDS.CHEMBATTLE_SOLO_MATCH_MAX, calculateBattleXp(correctCount, maxCombo));
       setEarnedXp(previewXp);
 
-      void Promise.all([
-        fetch("/api/student/gamification/battle-xp", {
+      const postBattleXpPromise = (async () => {
+        if (isPvpMatch) {
+          const res = await fetch("/api/student/gamification/battle-xp", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              roomCode: resolvedRoomCode,
+            }),
+          });
+          return res.ok ? res.json() : null;
+        }
+
+        const token =
+          soloMatchTokenRef.current ??
+          (soloTokenPromiseRef.current ? await soloTokenPromiseRef.current : null);
+        if (!token) {
+          return null;
+        }
+
+        const res = await fetch("/api/student/gamification/battle-xp", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            matchId,
+            matchToken: token,
             correctCount,
             maxCombo,
           }),
-        })
-          .then((res) => (res.ok ? res.json() : null))
-          .catch(() => null),
+        });
+        return res.ok ? res.json() : null;
+      })().catch(() => null);
+
+      void Promise.all([
+        postBattleXpPromise,
         fetch("/api/student/gamification/quest", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -180,9 +215,28 @@ export default function ChemBattlePage() {
       gameEndedRef.current = false;
       correctCountRef.current = 0;
       maxComboRef.current = 0;
-      matchIdRef.current = options?.startedAt
+      const nextMatchId = options?.startedAt
         ? `pvp-${options.startedAt}`
         : `solo-${Date.now()}-${soloSeed}`;
+      matchIdRef.current = nextMatchId;
+      soloMatchTokenRef.current = null;
+      soloTokenPromiseRef.current = null;
+
+      if (!options?.startedAt) {
+        soloTokenPromiseRef.current = fetch("/api/student/chembattle/solo-start", {
+          method: "POST",
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((json: { ok?: boolean; matchToken?: unknown } | null) => {
+            const token =
+              json?.ok && typeof json.matchToken === "string" ? json.matchToken : null;
+            if (matchIdRef.current === nextMatchId) {
+              soloMatchTokenRef.current = token;
+            }
+            return token;
+          })
+          .catch(() => null);
+      }
 
       if (options?.initialQuestion) {
         setPvpQuestion(options.initialQuestion);
@@ -248,6 +302,7 @@ export default function ChemBattlePage() {
     endGame,
   });
   opponentNameRef.current = pvp.opponent?.name;
+  activeRoomCodeRef.current = pvp.roomCode;
 
   // Countdown timer in battle
   const { handlePvpTimeout, roomCodeRef } = pvp;

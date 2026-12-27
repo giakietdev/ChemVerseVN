@@ -18,6 +18,7 @@ import {
 } from "@/lib/gemini";
 import { AiActionChip, AiPageContext } from "@/lib/ai-tools";
 import { balanceRedoxReaction, FAMOUS_REDOX_REACTIONS } from "@/lib/chem-redox";
+import { hasActiveExamSessionForUser } from "@/lib/active-exam-lock";
 
 export const dynamic = "force-dynamic";
 
@@ -25,31 +26,6 @@ const MAX_MESSAGE_LENGTH = 2000;
 const MAX_PAGE_CONTEXT_JSON_BYTES = 8192;
 const MAX_EQUATION_LENGTH = 300;
 const MAX_COMPOUND_LENGTH = 100;
-const ACTIVE_PROCTOR_WINDOW_MS = 5 * 60 * 1000;
-
-async function hasActiveExamSessionForUser(userId: string, now: Date = new Date()): Promise<boolean> {
-  const proctorCutoff = new Date(now.getTime() - ACTIVE_PROCTOR_WINDOW_MS);
-  const [activeAttempt, activeProctor] = await Promise.all([
-    prisma.examAttempt.findFirst({
-      where: {
-        userId,
-        status: "IN_PROGRESS",
-        expiresAt: { gt: now },
-      },
-      select: { id: true },
-    }),
-    prisma.liveProctorSession.findFirst({
-      where: {
-        studentId: userId,
-        status: "ACTIVE",
-        updatedAt: { gt: proctorCutoff },
-      },
-      select: { id: true },
-    }),
-  ]);
-
-  return Boolean(activeAttempt || activeProctor);
-}
 
 function parseJsonArray<T>(raw: string | null | undefined): T[] {
   if (!raw) return [];
@@ -399,6 +375,7 @@ export async function POST(req: NextRequest) {
   }
 
   // P1-1 Anti-Cheat: Chặn Gia sư AI trên cả 3 chế độ (chat, redox, reaction-chain) khi học sinh đang làm bài thi
+  // via SSOT @/lib/active-exam-lock (kiểm tra prisma.examAttempt.findFirst và prisma.liveProctorSession.findFirst).
   try {
     const isBlockedDuringExam = await hasActiveExamSessionForUser(auth.user.id);
     if (isBlockedDuringExam) {

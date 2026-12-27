@@ -270,6 +270,7 @@ export const XP_REWARDS = {
   EXAM_SUBMIT_PER_POINT: 10,
   EXAM_SUBMIT_MAX: 150,
   CHEMBATTLE_MATCH_MAX: 120,
+  CHEMBATTLE_SOLO_MATCH_MAX: 60,
   MISTAKE_BLITZ_PER_CORRECT: 4,
   MISTAKE_BLITZ_MAX_SESSION: 40,
 } as const;
@@ -386,7 +387,10 @@ export function computeNextStreak(
   };
 }
 
-export function calculateExamSubmitXp(totalScore: number): number {
+export function calculateExamSubmitXp(totalScore: number, answeredCount?: number): number {
+  if (answeredCount !== undefined && (!Number.isFinite(answeredCount) || answeredCount <= 0)) {
+    return 0;
+  }
   const safeScore = Number.isFinite(totalScore) ? Math.max(0, totalScore) : 0;
   return Math.min(
     XP_REWARDS.EXAM_SUBMIT_MAX,
