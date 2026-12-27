@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { resolveBlockedAnswerExamIds } from "@/lib/exam-answer-visibility";
 import {
   AiActionChip,
   AiToolActor,
@@ -50,11 +51,19 @@ export async function handleGetStudentLearningProfile(
         )
       : null;
 
+  const blockedExamIds =
+    actor.role === "STUDENT" && submissions.length > 0
+      ? await resolveBlockedAnswerExamIds(
+          actor.id,
+          submissions.map((s) => s.examId)
+        )
+      : new Set<string>();
+
   const recentExams = submissions.map((s) => {
-    const parsed = safeParseJson(s.misconceptionAnalysis) as Record<
-      string,
-      unknown
-    > | null;
+    const isBlocked = blockedExamIds.has(s.examId);
+    const parsed = isBlocked
+      ? null
+      : (safeParseJson(s.misconceptionAnalysis) as Record<string, unknown> | null);
     return {
       examId: s.examId,
       examCode: s.exam.code,
@@ -67,9 +76,9 @@ export async function handleGetStudentLearningProfile(
         part3: s.part3Score,
       },
       submittedAt: s.submittedAt.toISOString(),
-      radarScores: parsed?.radarScores ?? null,
-      trapsDetected: parsed?.trapsDetected ?? null,
-      weakTopics: parsed?.weakTopics ?? null,
+      radarScores: isBlocked ? null : (parsed?.radarScores ?? null),
+      trapsDetected: isBlocked ? null : (parsed?.trapsDetected ?? null),
+      weakTopics: isBlocked ? null : (parsed?.weakTopics ?? null),
     };
   });
 
