@@ -83,6 +83,7 @@ export interface ComputeAssignmentAnalyticsInput {
     instructions?: string;
     startTime: Date | string;
     dueDate: Date | string;
+    createdAt?: Date | string;
     allowLateSubmission: boolean;
     showAnswerAfterSubmit: boolean;
     maxAttempts: number;
@@ -114,6 +115,7 @@ export interface AssignmentStudentRow {
   part3Score: number | null;
   totalScore: number | null;
   attemptsCount: number;
+  expiredAttemptsCount: number;
   timeSpentSeconds: number | null;
   integrityScore: number | null;
   violationsCount: number | null;
@@ -481,6 +483,8 @@ function parseFiniteNumber(val: number | null | undefined, fallback: number): nu
   return val !== undefined && val !== null && Number.isFinite(val) ? val : fallback;
 }
 
+const SAFE_PART3_WRONG_ANSWER_RE = /^-?\d+(?:[.,]\d+)?$/;
+
 function analyzePart3Question(
   q: AnalyticsQuestionInput,
   winningAnswers: CanonicalAnswersPayload[]
@@ -516,7 +520,10 @@ function analyzePart3Question(
       correctCount += 1;
     } else {
       wrongCount += 1;
-      wrongValueCounts.set(trimmed, (wrongValueCounts.get(trimmed) ?? 0) + 1);
+      // P1-3: Chỉ gom đáp án số ngắn vào topWrongAnswers để chặn chữ quấy rối lên ProjectorReviewModal
+      if (trimmed.length <= 12 && SAFE_PART3_WRONG_ANSWER_RE.test(trimmed)) {
+        wrongValueCounts.set(trimmed, (wrongValueCounts.get(trimmed) ?? 0) + 1);
+      }
     }
   }
 
@@ -547,6 +554,20 @@ function analyzePart3Question(
   };
 }
 
+function isAttemptInAssignmentScope(
+  a: AnalyticsAttemptInput,
+  assignmentId: string,
+  classroomId: string,
+  examId: string
+): boolean {
+  if (a.examId !== examId) return false;
+  if (a.assignmentId === assignmentId) return true;
+  return (
+    (a.assignmentId === null || a.assignmentId === undefined) &&
+    (!a.classroomId || a.classroomId === classroomId)
+  );
+}
+
 function classifyStudentAttempt(
   attemptsForStudent: AnalyticsAttemptInput[],
   assignmentId: string,
@@ -555,17 +576,34 @@ function classifyStudentAttempt(
   nowMs: number
 ): AnalyticsAttemptInput | undefined {
   const active = attemptsForStudent.filter((a) => {
-    if (a.examId !== examId) return false;
+    if (!isAttemptInAssignmentScope(a, assignmentId, classroomId, examId)) return false;
     if (a.status !== "IN_PROGRESS") return false;
-    if (toDate(a.expiresAt).getTime() <= nowMs) return false;
-    if (a.assignmentId === assignmentId) return true;
-    return (a.assignmentId === null || a.assignmentId === undefined) &&
-      (!a.classroomId || a.classroomId === classroomId);
+    return toDate(a.expiresAt).getTime() > nowMs;
   });
 
   if (active.length === 0) return undefined;
   active.sort((a, b) => toDate(b.startedAt).getTime() - toDate(a.startedAt).getTime());
   return active[0];
+}
+
+function countExpiredAttemptsForStudent(
+  attemptsForStudent: AnalyticsAttemptInput[],
+  assignmentId: string,
+  classroomId: string,
+  examId: string,
+  nowMs: number
+): number {
+  let count = 0;
+  for (const a of attemptsForStudent) {
+    if (!isAttemptInAssignmentScope(a, assignmentId, classroomId, examId)) continue;
+    if (
+      a.status === "EXPIRED" ||
+      (a.status === "IN_PROGRESS" && toDate(a.expiresAt).getTime() <= nowMs)
+    ) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 const STATUS_SORT_ORDER: Record<AssignmentStudentStatus, number> = {
@@ -629,11 +667,24 @@ function buildStudentRow(
 ): { row: AssignmentStudentRow; winningAnswers?: CanonicalAnswersPayload } {
   const { input, submissionsByUser, attemptsByUser, dueDateMs, nowMs, isTeacherOwnedExam } = params;
   const rawSubs = submissionsByUser.get(member.studentId) ?? [];
+  const assignmentCreatedAtMs = input.assignment.createdAt
+    ? toDate(input.assignment.createdAt).getTime()
+    : undefined;
   const filteredSubs = filterSubmissionsForAssignment(rawSubs, {
     assignmentId: input.assignment.id,
     joinedAtMs: toDate(member.joinedAt).getTime(),
     isTeacherOwnedExam,
+    assignmentCreatedAtMs,
   }) as NormalizedSubmission[];
+
+  const studentAttempts = attemptsByUser.get(member.studentId) ?? [];
+  const expiredAttemptsCount = countExpiredAttemptsForStudent(
+    studentAttempts,
+    input.assignment.id,
+    input.classroom.id,
+    input.exam.id,
+    nowMs
+  );
 
   const winning = selectSubmissionByGradingMethod(filteredSubs, input.assignment.gradingMethod);
   if (winning) {
@@ -650,6 +701,7 @@ function buildStudentRow(
         part3Score: round2(winning.part3Score),
         totalScore: round2(winning.totalScore),
         attemptsCount: filteredSubs.length,
+        expiredAttemptsCount,
         timeSpentSeconds: winning.timeSpentSeconds ?? 0,
         integrityScore: winning.integrityScore,
         violationsCount: winning.violationsCount,
@@ -661,7 +713,7 @@ function buildStudentRow(
   }
 
   const activeAttempt = classifyStudentAttempt(
-    attemptsByUser.get(member.studentId) ?? [],
+    studentAttempts,
     input.assignment.id,
     input.classroom.id,
     input.exam.id,
@@ -680,6 +732,7 @@ function buildStudentRow(
       part3Score: null,
       totalScore: null,
       attemptsCount: 0,
+      expiredAttemptsCount,
       timeSpentSeconds: null,
       integrityScore: null,
       violationsCount: null,
@@ -933,8 +986,7 @@ export async function getAssignmentAnalytics(
             where: {
               userId: { in: studentIds },
               examId: assignment.examId,
-              status: "IN_PROGRESS",
-              expiresAt: { gt: now },
+              status: { in: ["IN_PROGRESS", "EXPIRED"] },
               OR: [
                 { assignmentId: assignment.id },
                 { assignmentId: null, classroomId: assignment.classroomId },
@@ -971,6 +1023,7 @@ export async function getAssignmentAnalytics(
       instructions: assignment.instructions,
       startTime: assignment.startTime,
       dueDate: assignment.dueDate,
+      createdAt: assignment.createdAt,
       allowLateSubmission: assignment.allowLateSubmission,
       showAnswerAfterSubmit: assignment.showAnswerAfterSubmit,
       maxAttempts: assignment.maxAttempts,

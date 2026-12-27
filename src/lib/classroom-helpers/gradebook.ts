@@ -1,4 +1,7 @@
 import { prisma } from "@/lib/prisma";
+import { CSV_UTF8_BOM, escapeCsvCell } from "@/lib/csv-escape";
+
+export { CSV_UTF8_BOM, escapeCsvCell };
 
 export interface StudentAssignmentGradeItem {
   assignmentId: string;
@@ -105,6 +108,7 @@ export interface GradebookClassroomInput {
     showAnswerAfterSubmit: boolean;
     maxAttempts: number | null;
     gradingMethod: string | null;
+    createdAt?: Date;
     exam: {
       id: string;
       code: string;
@@ -134,7 +138,8 @@ export interface GradebookSubmissionInput {
  * Cô lập bài nộp cho từng bài tập giao:
  * - Ưu tiên các bài nộp có `assignmentId === assignmentId`
  * - Giữ tương thích ngược (legacy fallback): bài nộp cũ có `assignmentId === null`
- *   nộp sau thời điểm học sinh vào lớp (hoặc đề do chính GV sở hữu)
+ *   phải nộp sau `max(joinedAtMs, assignmentCreatedAtMs)` (và nếu có `assignmentCreatedAtMs`,
+ *   kể cả đề của chính GV vẫn yêu cầu `submittedAt >= assignmentCreatedAtMs` để không tính nhầm bài tự luyện cũ)
  * - Loại bỏ hoàn toàn bài nộp gắn `assignmentId` của bài tập khác
  */
 export function filterSubmissionsForAssignment(
@@ -143,17 +148,24 @@ export function filterSubmissionsForAssignment(
     assignmentId: string;
     joinedAtMs: number;
     isTeacherOwnedExam: boolean;
+    assignmentCreatedAtMs?: number;
   }
 ): GradebookSubmissionInput[] {
   const explicit = rawSubList.filter((s) => s.assignmentId === params.assignmentId);
   if (explicit.length > 0) {
     return explicit;
   }
+  const hasCreatedAt = params.assignmentCreatedAtMs !== undefined;
+  const createdAtMs = params.assignmentCreatedAtMs ?? 0;
   return rawSubList.filter((s) => {
     if (s.assignmentId !== undefined && s.assignmentId !== null) {
       return false;
     }
-    return params.isTeacherOwnedExam || s.submittedAt.getTime() >= params.joinedAtMs;
+    const submittedAtMs = s.submittedAt.getTime();
+    if (params.isTeacherOwnedExam) {
+      return hasCreatedAt ? submittedAtMs >= createdAtMs : true;
+    }
+    return submittedAtMs >= Math.max(params.joinedAtMs, createdAtMs);
   });
 }
 
@@ -216,11 +228,15 @@ export function buildClassroomGradebookSummary(
           classroom.teacherId && assignment.exam.createdById === classroom.teacherId
         );
         const joinedAtMs = member.joinedAt.getTime();
-        // P0-3 + P1-1: Ưu tiên bài nộp gắn đúng assignmentId, fallback legacy (assignmentId === null && submittedAt >= joinedAt)
+        const assignmentCreatedAtMs = assignment.createdAt
+          ? assignment.createdAt.getTime()
+          : undefined;
+        // P0-3 + P1-1 + P2-3: Ưu tiên bài nộp gắn đúng assignmentId, fallback legacy chặn bài tự luyện trước lúc giao bài
         const subList = filterSubmissionsForAssignment(rawSubList, {
           assignmentId: assignment.id,
           joinedAtMs,
           isTeacherOwnedExam,
+          assignmentCreatedAtMs,
         });
         const sub = selectSubmissionByGradingMethod(subList, assignment.gradingMethod);
         const attemptsCount = subList.length;
@@ -504,35 +520,6 @@ export async function computeClassroomGradebookAndRankings(
 ): Promise<ClassroomGradebookSummary | null> {
   const gradebooks = await computeClassroomGradebooksBatch([classroomId]);
   return gradebooks.get(classroomId) ?? null;
-}
-
-export const CSV_UTF8_BOM = "\uFEFF";
-
-/**
- * Chuẩn hóa một ô CSV với cơ chế chống CSV Formula Injection (OWASP):
- * - Chặn cả chuỗi bắt đầu trực tiếp bằng =, +, -, @, \t, \r
- * - Chặn cả chuỗi có khoảng trắng dẫn đầu (space, tab, NBSP, newline) trước =, +, -, @
- *   (ví dụ: " =SUM(A1:A2)", "\t+1", "  -2+2", "\t@SUM")
- */
-export function escapeCsvCell(val: string | number | null | undefined): string {
-  let str = val === null || val === undefined ? "" : String(val);
-  const trimmedLeading = str.replace(/^[\s\u00A0]+/, "");
-  if (
-    /^[=+\-@\t\r]/.test(str) ||
-    (trimmedLeading.length > 0 && /^[=+\-@]/.test(trimmedLeading))
-  ) {
-    str = `'${str}`;
-  }
-  if (
-    str.includes(",") ||
-    str.includes(";") ||
-    str.includes('"') ||
-    str.includes("\n") ||
-    str.includes("\r")
-  ) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 /**

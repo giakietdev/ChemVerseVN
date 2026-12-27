@@ -549,28 +549,7 @@ describe("Milestone 3 Pillar 2 — Department Exam Bank, Clone & Classroom Join 
     assert.equal(existingJoinJson.ok, true);
     assert.equal(existingJoinJson.alreadyMember, true);
 
-    // Also test POST /api/classrooms student join branch
-    (prisma.classroomMember as unknown as Record<string, unknown>).findUnique = async ({
-      where,
-    }: {
-      where: { classroomId_studentId: { studentId: string } };
-    }) => {
-      if (where.classroomId_studentId.studentId === "student-existing") {
-        return {
-          id: "mem-existing",
-          classroomId: "cls-locked",
-          studentId: "student-existing",
-          status: "APPROVED",
-          joinedAt: new Date("2026-03-01T00:00:00Z"),
-        };
-      }
-      return null;
-    };
-    (prisma.classroomMember as unknown as Record<string, unknown>).create = async () => {
-      memberCreateCalled = true;
-      return null;
-    };
-
+    // P2-1: POST /api/classrooms now strictly requires TEACHER/ADMIN (students must use /api/classrooms/join)
     const newJoinDirectReq = await makeAuthedRequest("http://localhost/api/classrooms", {
       method: "POST",
       role: "STUDENT",
@@ -579,18 +558,8 @@ describe("Milestone 3 Pillar 2 — Department Exam Bank, Clone & Classroom Join 
     });
     const newJoinDirectRes = await classroomsPost(newJoinDirectReq);
     assert.equal(newJoinDirectRes.status, 403);
-    assert.equal((await newJoinDirectRes.json()).code, "CLASSROOM_JOIN_LOCKED");
+    assert.equal((await newJoinDirectRes.json()).code, "FORBIDDEN_ROLE");
     assert.equal(memberCreateCalled, false);
-
-    const existingJoinDirectReq = await makeAuthedRequest("http://localhost/api/classrooms", {
-      method: "POST",
-      role: "STUDENT",
-      userId: "student-existing",
-      body: { classCode: "CHEM12" },
-    });
-    const existingJoinDirectRes = await classroomsPost(existingJoinDirectReq);
-    assert.equal(existingJoinDirectRes.status, 200);
-    assert.equal((await existingJoinDirectRes.json()).alreadyJoined, true);
   });
 
   it("6. Classroom PATCH toggles isJoinLocked, GET returns it, APPROVE_ALL & assignment shuffle defaults work", async () => {
@@ -672,7 +641,7 @@ describe("Milestone 3 Pillar 2 — Department Exam Bank, Clone & Classroom Join 
     assert.equal(approveAllRes.status, 200);
     assert.equal((await approveAllRes.json()).updatedCount, 4);
 
-    // Assigning DEPARTMENT exam succeeds with default shuffleQuestions=true, shuffleOptions=true
+    // Assigning DEPARTMENT exam owned by teacher-a triggers Q2-A auto-clone snapshot with default shuffleQuestions=true, shuffleOptions=true
     (prisma.exam as unknown as Record<string, unknown>).findFirst = async ({
       where,
     }: {
@@ -684,6 +653,12 @@ describe("Milestone 3 Pillar 2 — Department Exam Bank, Clone & Classroom Join 
           id: "exam-dept",
           code: "CV-DEPT",
           title: "Đề Tổ Hóa",
+          description: "Đề nội bộ tổ",
+          grade: 12,
+          textbookSeries: "KNTT",
+          durationMinutes: 50,
+          totalScore: 10,
+          isAiGenerated: false,
           isPublished: false,
           isDepartmentShared: true,
           createdById: "teacher-a",
@@ -694,6 +669,12 @@ describe("Milestone 3 Pillar 2 — Department Exam Bank, Clone & Classroom Join 
         id: "exam-priv",
         code: "CV-PRIV",
         title: "Đề riêng tư",
+        description: "",
+        grade: 12,
+        textbookSeries: "KNTT",
+        durationMinutes: 50,
+        totalScore: 10,
+        isAiGenerated: false,
         isPublished: false,
         isDepartmentShared: false,
         createdById: "teacher-a",
@@ -701,25 +682,60 @@ describe("Milestone 3 Pillar 2 — Department Exam Bank, Clone & Classroom Join 
       };
     };
 
+    (prisma.question as unknown as Record<string, unknown>).findMany = async () => [
+      {
+        id: "q-1",
+        topicId: null,
+        type: "MULTIPLE_CHOICE",
+        partNumber: 1,
+        orderIndex: 1,
+        cognitiveLevel: "NHAN_BIET",
+        stem: "Câu 1",
+        optionsJson: JSON.stringify({ A: "1", B: "2", C: "3", D: "4" }),
+        correctOption: "A",
+        statementsJson: null,
+        shortAnswerValue: null,
+        shortAnswerTolerance: null,
+        shortAnswerUnit: null,
+        explanation: "Giải thích",
+        conservationMethod: null,
+        commonMisconception: null,
+      },
+    ];
+
     let createdAssignmentData: Record<string, unknown> | null = null;
-    (prisma.classroomAssignment as unknown as Record<string, unknown>).create = async ({
-      data,
-    }: {
-      data: Record<string, unknown>;
-    }) => {
-      createdAssignmentData = data;
-      return {
-        id: "asg-1",
-        ...data,
-        createdAt: new Date("2026-04-05T00:00:00Z"),
+    (prisma as unknown as Record<string, unknown>).$transaction = async (
+      fn: (tx: unknown) => Promise<unknown>
+    ) => {
+      const tx = {
         exam: {
-          id: "exam-dept",
-          code: "CV-DEPT",
-          title: "Đề Tổ Hóa",
-          durationMinutes: 50,
-          totalScore: 10,
+          create: async ({ data }: { data: Record<string, unknown> }) => ({
+            id: "exam-snap-1",
+            ...data,
+          }),
+        },
+        question: {
+          createMany: async () => ({ count: 1 }),
+        },
+        classroomAssignment: {
+          create: async ({ data }: { data: Record<string, unknown> }) => {
+            createdAssignmentData = data;
+            return {
+              id: "asg-1",
+              ...data,
+              createdAt: new Date("2026-04-05T00:00:00Z"),
+              exam: {
+                id: String(data.examId),
+                code: "SNAP-2026-ABCDEF",
+                title: "Đề Tổ Hóa",
+                durationMinutes: 50,
+                totalScore: 10,
+              },
+            };
+          },
         },
       };
+      return fn(tx);
     };
 
     const assignDeptReq = await makeAuthedRequest(
@@ -739,6 +755,8 @@ describe("Milestone 3 Pillar 2 — Department Exam Bank, Clone & Classroom Join 
     });
     assert.equal(assignDeptRes.status, 200);
     const assignDeptJson = await assignDeptRes.json();
+    assert.equal(assignDeptJson.clonedFromExamId, "exam-dept");
+    assert.equal(assignDeptJson.assignment.examId, "exam-snap-1");
     assert.equal(assignDeptJson.assignment.shuffleQuestions, true);
     assert.equal(assignDeptJson.assignment.shuffleOptions, true);
     assert.equal(

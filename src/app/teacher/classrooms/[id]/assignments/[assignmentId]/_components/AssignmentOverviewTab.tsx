@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Users,
@@ -18,6 +19,7 @@ import type {
 interface AssignmentOverviewTabProps {
   analytics: AssignmentAnalyticsResult;
   onSwitchToItems: () => void;
+  onRefreshAnalytics?: () => void | Promise<void>;
 }
 
 type StudentFilter = "ALL" | AssignmentStudentStatus;
@@ -91,9 +93,50 @@ function IntegrityBadge({ student }: { student: AssignmentStudentRow }) {
 export function AssignmentOverviewTab({
   analytics,
   onSwitchToItems,
+  onRefreshAnalytics,
 }: AssignmentOverviewTabProps) {
   const [statusFilter, setStatusFilter] = useState<StudentFilter>("ALL");
+  const [waivingStudentId, setWaivingStudentId] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
   const { summary, students, items } = analytics;
+
+  const handleGrantExtraAttempt = async (student: AssignmentStudentRow) => {
+    setWaivingStudentId(student.studentId);
+    setActionFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/classrooms/${encodeURIComponent(analytics.classroom.id)}/assignments/${encodeURIComponent(analytics.assignment.id)}/reset-attempt`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ studentId: student.studentId }),
+        }
+      );
+      const json = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok || !json.ok) {
+        setActionFeedback({
+          type: "error",
+          message: json.error || "Không thể cấp thêm lượt làm bài.",
+        });
+        return;
+      }
+      setActionFeedback({
+        type: "success",
+        message: `${student.fullName}: ${json.message || "Đã cấp thêm 1 lượt làm bài cho học sinh."}`,
+      });
+      await onRefreshAnalytics?.();
+    } catch {
+      setActionFeedback({
+        type: "error",
+        message: "Lỗi kết nối khi cấp thêm lượt làm bài.",
+      });
+    } finally {
+      setWaivingStudentId(null);
+    }
+  };
 
   const highErrorItemsCount = useMemo(
     () => items.filter((item) => item.errorRate > 40).length,
@@ -239,6 +282,19 @@ export function AssignmentOverviewTab({
           </div>
         </div>
 
+        {actionFeedback && (
+          <div
+            role="status"
+            className={`px-4 py-2.5 rounded-xl border text-xs font-medium ${
+              actionFeedback.type === "success"
+                ? "bg-success-soft text-success-ink border-success/30"
+                : "bg-phenol-soft text-phenol-ink border-phenol/30"
+            }`}
+          >
+            {actionFeedback.message}
+          </div>
+        )}
+
         <div className="surface-card overflow-hidden">
           <div className="w-full max-w-full overflow-x-auto">
             <table className="w-full min-w-[780px] text-left border-collapse text-sm">
@@ -285,7 +341,29 @@ export function AssignmentOverviewTab({
                         {st.totalScore !== null ? st.totalScore.toFixed(2) : "—"}
                       </td>
                       <td className="py-3 px-4 tabular-nums text-ink-secondary whitespace-nowrap">
-                        {st.attemptsCount > 0 ? `${st.attemptsCount} lượt` : "—"}
+                        <div className="flex flex-col items-start gap-1">
+                          <span>{st.attemptsCount > 0 ? `${st.attemptsCount} lượt` : "—"}</span>
+                          {analytics.assignment.maxAttempts > 0 && st.expiredAttemptsCount > 0 && (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-warning-soft text-warning-ink border border-warning/30 text-[11px] font-semibold">
+                                Hết giờ: {st.expiredAttemptsCount}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={waivingStudentId === st.studentId}
+                                onClick={() => void handleGrantExtraAttempt(st)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-accent-soft text-accent-ink border border-accent/25 hover:bg-accent hover:text-white text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <RotateCcw className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {waivingStudentId === st.studentId
+                                    ? "Đang cấp..."
+                                    : "Cấp thêm 1 lượt"}
+                                </span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 tabular-nums text-ink-secondary whitespace-nowrap">
                         {formatDurationMinutes(st.timeSpentSeconds)}

@@ -22,6 +22,9 @@ function buildNormalizedDatabaseUrl(): string | undefined {
       if (!parsed.searchParams.has("connect_timeout")) {
         parsed.searchParams.set("connect_timeout", "15");
       }
+      if (!parsed.searchParams.has("pool_timeout")) {
+        parsed.searchParams.set("pool_timeout", "20");
+      }
       return parsed.toString();
     }
     return rawUrl;
