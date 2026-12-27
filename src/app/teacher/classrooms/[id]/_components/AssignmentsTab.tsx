@@ -3,6 +3,7 @@
 import React from "react";
 import Link from "next/link";
 import {
+  BarChart3,
   Calendar,
   Clock,
   ExternalLink,
@@ -188,7 +189,15 @@ export function AssignmentsTab({
                     </span>
                   </span>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link
+                      href={`/teacher/classrooms/${resolvedClassroomId}/assignments/${asg.id}`}
+                      className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg bg-accent-soft hover:bg-accent text-accent-ink hover:text-white border border-accent/25 text-xs font-semibold transition-colors whitespace-nowrap"
+                    >
+                      <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Phân tích &amp; Chữa bài</span>
+                    </Link>
+
                     <button
                       type="button"
                       onClick={() => onEditAssignment(asg)}

@@ -506,27 +506,39 @@ export async function computeClassroomGradebookAndRankings(
   return gradebooks.get(classroomId) ?? null;
 }
 
+export const CSV_UTF8_BOM = "\uFEFF";
+
+/**
+ * Chuẩn hóa một ô CSV với cơ chế chống CSV Formula Injection (OWASP):
+ * - Chặn cả chuỗi bắt đầu trực tiếp bằng =, +, -, @, \t, \r
+ * - Chặn cả chuỗi có khoảng trắng dẫn đầu (space, tab, NBSP, newline) trước =, +, -, @
+ *   (ví dụ: " =SUM(A1:A2)", "\t+1", "  -2+2", "\t@SUM")
+ */
+export function escapeCsvCell(val: string | number | null | undefined): string {
+  let str = val === null || val === undefined ? "" : String(val);
+  const trimmedLeading = str.replace(/^[\s\u00A0]+/, "");
+  if (
+    /^[=+\-@\t\r]/.test(str) ||
+    (trimmedLeading.length > 0 && /^[=+\-@]/.test(trimmedLeading))
+  ) {
+    str = `'${str}`;
+  }
+  if (
+    str.includes(",") ||
+    str.includes(";") ||
+    str.includes('"') ||
+    str.includes("\n") ||
+    str.includes("\r")
+  ) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
 /**
  * Tạo chuỗi CSV (có BOM UTF-8) để Giáo viên tải về bảng điểm Excel
  */
 export function buildClassroomGradebookCsv(gradebook: ClassroomGradebookSummary): string {
-  const escapeCsv = (val: string | number | null | undefined) => {
-    let str = val === null || val === undefined ? "" : String(val);
-    if (/^[=+\-@\t\r]/.test(str)) {
-      str = `'${str}`;
-    }
-    if (
-      str.includes(",") ||
-      str.includes(";") ||
-      str.includes('"') ||
-      str.includes("\n") ||
-      str.includes("\r")
-    ) {
-      return `"${str.replace(/"/g, '""')}"`;
-    }
-    return str;
-  };
-
   const assignmentHeaders = gradebook.assignments.map(
     (a, idx) => `Bai_${idx + 1}_${a.examCode} (Thang 10)`
   );
@@ -543,7 +555,7 @@ export function buildClassroomGradebookCsv(gradebook: ClassroomGradebookSummary)
     "Diem Trung Binh",
   ];
 
-  const lines = [headers.map(escapeCsv).join(",")];
+  const lines = [headers.map(escapeCsvCell).join(",")];
 
   for (const st of gradebook.students) {
     const scores = st.assignmentGrades.map((ag) =>
@@ -564,8 +576,8 @@ export function buildClassroomGradebookCsv(gradebook: ClassroomGradebookSummary)
       st.averageScore,
     ];
 
-    lines.push(row.map(escapeCsv).join(","));
+    lines.push(row.map(escapeCsvCell).join(","));
   }
 
-  return "\uFEFF" + lines.join("\r\n");
+  return CSV_UTF8_BOM + lines.join("\r\n");
 }
