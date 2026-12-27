@@ -41,9 +41,20 @@ test.describe("Milestone 3 School-Ready Flows (Shuffle, Dept Bank, Lock, Analyti
     let classroomId: string | null = null;
 
     try {
-      // 1. Teacher clones THPT2025-HOA-001 -> private draft -> share to Department only
+      // 1. Resolve THPT2025-HOA-001 UUID -> clone -> private draft -> share to Department only
+      const listExamsRes = await teacher.context.get("/api/teacher/my-exams");
+      expect(listExamsRes.status()).toBe(200);
+      const listExamsBody = (await listExamsRes.json()) as {
+        ok?: boolean;
+        exams?: Array<{ id: string; code: string }>;
+      };
+      const baseExam = (listExamsBody.exams ?? []).find(
+        (ex) => ex.code === BASE_EXAM_CODE
+      );
+      expect(baseExam?.id, `Missing seeded exam ${BASE_EXAM_CODE}`).toBeTruthy();
+
       const cloneRes = await teacher.context.post(
-        `/api/teacher/exams/${encodeURIComponent(BASE_EXAM_CODE)}/clone`,
+        `/api/teacher/exams/${baseExam!.id}/clone`,
         { data: { title: `E2E M3 Dept Exam ${Date.now()}` } }
       );
       expect(cloneRes.status()).toBe(201);
@@ -232,11 +243,21 @@ test.describe("Milestone 3 School-Ready Flows (Shuffle, Dept Bank, Lock, Analyti
         `/teacher/classrooms/${classroomId}/assignments/${assignmentId}`,
         { waitUntil: "domcontentloaded" }
       );
-      await expect(page.getByText("Kiểm tra M3 Trộn đề")).toBeVisible({ timeout: 15_000 });
+      await expect(
+        page.getByRole("heading", { name: "Kiểm tra M3 Trộn đề" })
+      ).toBeVisible({ timeout: 15_000 });
       await page.getByRole("button", { name: /Chiếu chữa bài/ }).click();
-      await expect(page.getByText(/Chiếu chữa bài|Câu/)).toBeVisible();
+      const projectorDialog = page.getByRole("dialog", {
+        name: "Chế độ chiếu chữa bài ẩn danh",
+      });
+      await expect(projectorDialog).toBeVisible();
+      await expect(projectorDialog).not.toContainText(
+        SEED_ACCOUNTS.student10.email
+      );
       await page.keyboard.press("Escape");
+      await expect(projectorDialog).toBeHidden();
 
+      await page.context().clearCookies();
       await loginViaUi(
         page,
         SEED_ACCOUNTS.student10.email,
@@ -244,7 +265,9 @@ test.describe("Milestone 3 School-Ready Flows (Shuffle, Dept Bank, Lock, Analyti
         /\/student\/dashboard/
       );
       await page.goto("/student/mistakes", { waitUntil: "domcontentloaded" });
-      await expect(page.getByText(/Sổ tay lỗi sai|Kho lỗi sai/i)).toBeVisible({
+      await expect(
+        page.getByRole("heading", { name: /Kho lỗi sai/i })
+      ).toBeVisible({
         timeout: 15_000,
       });
     } finally {
