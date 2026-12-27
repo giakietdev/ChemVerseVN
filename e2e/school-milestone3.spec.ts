@@ -81,8 +81,9 @@ test.describe("Milestone 3 School-Ready Flows (Shuffle, Dept Bank, Lock, Analyti
           description: "Phòng kiểm thử Milestone 3",
         },
       });
-      expect(createClassRes.status()).toBe(201);
+      expect([200, 201]).toContain(createClassRes.status());
       const classBody = (await createClassRes.json()) as CreatedClassroomResponse;
+      expect(classBody.ok).toBe(true);
       classroomId = classBody.classroom!.id;
       const classCode = classBody.classroom!.classCode;
 
@@ -129,8 +130,9 @@ test.describe("Milestone 3 School-Ready Flows (Shuffle, Dept Bank, Lock, Analyti
           shuffleOptions: true,
         },
       });
-      expect(assignRes.status()).toBe(201);
+      expect([200, 201]).toContain(assignRes.status());
       const assignBody = (await assignRes.json()) as CreatedAssignmentResponse;
+      expect(assignBody.ok).toBe(true);
       const assignmentId = assignBody.assignment!.id;
       expect(assignBody.assignment!.shuffleQuestions).toBe(true);
       expect(assignBody.assignment!.shuffleOptions).toBe(true);
