@@ -2,6 +2,7 @@ import { SessionStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { evaluateDistributedRateLimit } from "@/lib/redis";
 import { logStructuredEvent } from "@/lib/observability";
+import { deleteProctorSnapshots } from "@/lib/proctor-storage";
 
 const RETENTION_THROTTLE_WINDOW_SECONDS = 6 * 60 * 60; // 6 hours
 const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -57,6 +58,26 @@ export async function pruneExpiredOperationalRecords(options?: {
   const sessionCutoff = new Date(nowMs - 30 * ONE_DAY_MS);
   const emergencyLockGuardCutoff = new Date(nowMs - 48 * ONE_HOUR_MS);
 
+  // P0-3: Thu thập URL snapshot Private Blob sắp bị xóa trước khi deleteMany (best-effort)
+  let staleProctorSnapshotUrls: string[] = [];
+  try {
+    const staleSnapshots = await prisma.liveProctorSession.findMany({
+      where: {
+        status: { not: "ACTIVE" },
+        updatedAt: { lt: sessionCutoff },
+        latestSnapshot: { not: null },
+      },
+      select: { latestSnapshot: true },
+    });
+    staleProctorSnapshotUrls = staleSnapshots
+      .map((row) => row.latestSnapshot)
+      .filter((u): u is string => typeof u === "string" && u.length > 0);
+  } catch (err) {
+    logStructuredEvent("warn", "retention_proctor_snapshot_lookup_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   const [tokensRes, otpEmailsRes, alertEmailsRes, sessionLogsRes, proctorRes] =
     await Promise.all([
       prisma.verificationToken.deleteMany({
@@ -98,6 +119,17 @@ export async function pruneExpiredOperationalRecords(options?: {
         },
       }),
     ]);
+
+  if (staleProctorSnapshotUrls.length > 0) {
+    try {
+      await deleteProctorSnapshots(staleProctorSnapshotUrls);
+    } catch (err) {
+      logStructuredEvent("warn", "retention_proctor_snapshot_delete_failed", {
+        count: staleProctorSnapshotUrls.length,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 
   const summary: RetentionPruneSummary = {
     skipped: false,

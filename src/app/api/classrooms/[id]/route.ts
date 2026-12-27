@@ -12,6 +12,8 @@ import {
 } from "@/lib/classroom-helpers";
 import { TextbookSeries } from "@prisma/client";
 import { getClassroomXpLeaderboard } from "@/lib/gamification-server";
+import { scheduleBackgroundTask } from "@/lib/background";
+import { deleteProctorSnapshots } from "@/lib/proctor-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -489,9 +491,26 @@ export async function DELETE(
       );
     }
 
+    // P0-3: Thu hồi LiveProctorSession mồ côi (không có FK cascade) và xóa ảnh Private Blob
+    const proctorSnapshots = await prisma.liveProctorSession.findMany({
+      where: { classroomId: resolved.id, latestSnapshot: { not: null } },
+      select: { latestSnapshot: true },
+    });
+    const snapshotUrls = proctorSnapshots
+      .map((row) => row.latestSnapshot)
+      .filter((u): u is string => typeof u === "string" && u.length > 0);
+
+    await prisma.liveProctorSession.deleteMany({
+      where: { classroomId: resolved.id },
+    });
+
     await prisma.classroom.delete({
       where: { id: resolved.id },
     });
+
+    if (snapshotUrls.length > 0) {
+      scheduleBackgroundTask(() => deleteProctorSnapshots(snapshotUrls));
+    }
 
     return NextResponse.json({
       ok: true,

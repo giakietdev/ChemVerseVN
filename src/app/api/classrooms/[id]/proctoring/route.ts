@@ -168,8 +168,7 @@ async function handleSnapshotUpload(params: {
 
 function buildUpdatedEventsLog(params: {
   existing: { id: string; eventsLogJson: string; examId: string } | null;
-  isDifferentExam: boolean;
-  isSessionStart: boolean;
+  isNewAttemptCycle: boolean;
   violationType: string | undefined;
   violationDetail: string | undefined;
   violationDetails: string | undefined;
@@ -178,8 +177,7 @@ function buildUpdatedEventsLog(params: {
 }): ProctorViolationEvent[] {
   const {
     existing,
-    isDifferentExam,
-    isSessionStart,
+    isNewAttemptCycle,
     violationType,
     violationDetail,
     violationDetails,
@@ -187,7 +185,7 @@ function buildUpdatedEventsLog(params: {
   } = params;
 
   let eventsLog: ProctorViolationEvent[] =
-    existing && !(isSessionStart && isDifferentExam)
+    existing && !isNewAttemptCycle
       ? parseEventsLog(existing.eventsLogJson, existing.id)
       : [];
 
@@ -225,15 +223,33 @@ function buildProctorUpdatePayload(params: {
     eventsLogJson: string;
   };
   shouldClearTeacherAction: boolean;
+  isFreshExamOrAssignment: boolean;
+  shouldClearSnapshot: boolean;
   storedUrl: string | null;
 }) {
-  const { existing, body, commonFields, shouldClearTeacherAction, storedUrl } = params;
+  const {
+    existing,
+    body,
+    commonFields,
+    shouldClearTeacherAction,
+    isFreshExamOrAssignment,
+    shouldClearSnapshot,
+    storedUrl,
+  } = params;
   return {
     ...commonFields,
     examId: body.examId || existing.examId,
-    ...(body.assignmentId ? { assignmentId: body.assignmentId } : {}),
+    ...(isFreshExamOrAssignment
+      ? { assignmentId: body.assignmentId || null }
+      : body.assignmentId
+        ? { assignmentId: body.assignmentId }
+        : {}),
     ...(shouldClearTeacherAction ? { teacherAction: null, teacherMessage: null } : {}),
-    ...(storedUrl ? { latestSnapshot: storedUrl } : {}),
+    ...(storedUrl
+      ? { latestSnapshot: storedUrl }
+      : shouldClearSnapshot
+        ? { latestSnapshot: null }
+        : {}),
   };
 }
 
@@ -453,26 +469,33 @@ export async function POST(
         currentQuestion: parseBoundedInt(body.currentQuestion, existing?.currentQuestion || 1, 1),
         totalQuestions: parseBoundedInt(body.totalQuestions, existing?.totalQuestions || 28, 1),
         timeLeftSeconds: parseBoundedInt(body.timeLeftSeconds, existing?.timeLeftSeconds ?? 3000, 0),
-        violationsCount: parseBoundedInt(body.violationsCount, existing?.violationsCount ?? 0, 0),
+        violationsCount: parseBoundedInt(body.violationsCount, 0, 0),
       };
 
       const nextState = computeNextProctorState({
         existing,
         incomingStatus,
         incomingExamId: body.examId,
+        incomingAssignmentId: body.assignmentId || null,
         eventType: body.eventType,
         parsedViolations: nextMetrics.violationsCount,
         parsedIntegrity,
       });
 
-      const isSessionStart =
-        body.eventType === "SESSION_START" ||
-        Boolean(existing && existing.status === "SUBMITTED" && incomingStatus === "ACTIVE");
+      // P0-3: Xóa ảnh Blob cũ khi định dạng file thay đổi (.webp <-> .jpeg) hoặc khi mở đề/bài giao mới
+      if (storedUrl && existing?.latestSnapshot && existing.latestSnapshot !== storedUrl) {
+        redundantSnapshotUrls.push(existing.latestSnapshot);
+      }
+      const shouldClearSnapshot = Boolean(
+        nextState.isFreshExamOrAssignment && !storedUrl && existing?.latestSnapshot
+      );
+      if (shouldClearSnapshot && existing?.latestSnapshot) {
+        redundantSnapshotUrls.push(existing.latestSnapshot);
+      }
 
       const eventsLog = buildUpdatedEventsLog({
         existing,
-        isDifferentExam: nextState.isDifferentExam,
-        isSessionStart,
+        isNewAttemptCycle: nextState.isNewAttemptCycle,
         violationType: body.violationType,
         violationDetail: body.violationDetail,
         violationDetails: body.violationDetails,
@@ -499,6 +522,8 @@ export async function POST(
             body,
             commonFields,
             shouldClearTeacherAction: nextState.shouldClearTeacherAction,
+            isFreshExamOrAssignment: nextState.isFreshExamOrAssignment,
+            shouldClearSnapshot,
             storedUrl,
           }),
         });
@@ -621,6 +646,21 @@ async function handleTeacherPatchAction(params: {
       ...(action === "CLEAR" && targetSession.status === "DISQUALIFIED" ? { status: "ACTIVE" } : {}),
     },
   });
+
+  // P0-3: Đồng bộ đánh dấu ExamAttempt đang IN_PROGRESS sang DISQUALIFIED khi giáo viên bấm FORCE_SUBMIT
+  if (action === "FORCE_SUBMIT" && targetSession.examId) {
+    await prisma.examAttempt.updateMany({
+      where: {
+        userId: targetSession.studentId,
+        examId: targetSession.examId,
+        status: "IN_PROGRESS",
+        ...(targetSession.assignmentId ? { assignmentId: targetSession.assignmentId } : {}),
+      },
+      data: {
+        status: "DISQUALIFIED",
+      },
+    });
+  }
 
   return NextResponse.json({ ok: true, session: updated });
 }

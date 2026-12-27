@@ -4,6 +4,8 @@ import { prisma } from "@/lib/prisma";
 import { requireAuthenticatedApi } from "@/lib/session-guard";
 import { broadcastUserSessionRevocation } from "@/lib/session-events";
 import { apiErrorResponse } from "@/lib/api-error";
+import { scheduleBackgroundTask } from "@/lib/background";
+import { deleteProctorSnapshots } from "@/lib/proctor-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -369,7 +371,40 @@ export async function DELETE(
       });
     }
 
+    // P0-3: Thu hồi ảnh Private Blob của học sinh bị xóa hoặc các lớp thuộc giáo viên bị xóa
+    const taughtClassrooms = await prisma.classroom.findMany({
+      where: { teacherId: id },
+      select: { id: true },
+    });
+    const taughtClassroomIds = taughtClassrooms.map((c) => c.id);
+
+    const proctorSnapshots = await prisma.liveProctorSession.findMany({
+      where: {
+        latestSnapshot: { not: null },
+        OR: [
+          { studentId: id },
+          ...(taughtClassroomIds.length > 0
+            ? [{ classroomId: { in: taughtClassroomIds } }]
+            : []),
+        ],
+      },
+      select: { latestSnapshot: true },
+    });
+    const snapshotUrls = proctorSnapshots
+      .map((row) => row.latestSnapshot)
+      .filter((u): u is string => typeof u === "string" && u.length > 0);
+
+    if (taughtClassroomIds.length > 0) {
+      await prisma.liveProctorSession.deleteMany({
+        where: { classroomId: { in: taughtClassroomIds } },
+      });
+    }
+
     await prisma.user.delete({ where: { id } });
+
+    if (snapshotUrls.length > 0) {
+      scheduleBackgroundTask(() => deleteProctorSnapshots(snapshotUrls));
+    }
 
     return NextResponse.json({
       ok: true,

@@ -3,11 +3,13 @@ export function computeNextProctorState(params: {
     status: string;
     teacherAction: string | null;
     examId: string;
+    assignmentId?: string | null;
     violationsCount: number;
     integrityScore: number;
   } | null;
   incomingStatus: string;
   incomingExamId: string | undefined;
+  incomingAssignmentId?: string | null;
   eventType: string | undefined;
   parsedViolations: number;
   parsedIntegrity: number;
@@ -16,11 +18,20 @@ export function computeNextProctorState(params: {
   isDisqualifiedLocked: boolean;
   shouldClearTeacherAction: boolean;
   isDifferentExam: boolean;
+  isFreshExamOrAssignment: boolean;
+  isNewAttemptCycle: boolean;
   violationsCount: number;
   integrityScore: number;
 } {
-  const { existing, incomingStatus, incomingExamId, eventType, parsedViolations, parsedIntegrity } =
-    params;
+  const {
+    existing,
+    incomingStatus,
+    incomingExamId,
+    incomingAssignmentId,
+    eventType,
+    parsedViolations,
+    parsedIntegrity,
+  } = params;
 
   if (!existing) {
     return {
@@ -28,6 +39,8 @@ export function computeNextProctorState(params: {
       isDisqualifiedLocked: false,
       shouldClearTeacherAction: false,
       isDifferentExam: false,
+      isFreshExamOrAssignment: false,
+      isNewAttemptCycle: false,
       violationsCount: parsedViolations,
       integrityScore: parsedIntegrity,
     };
@@ -36,20 +49,33 @@ export function computeNextProctorState(params: {
   const isDifferentExam = Boolean(
     incomingExamId && existing.examId && existing.examId !== incomingExamId
   );
-  const isSessionStart =
-    eventType === "SESSION_START" || (existing.status === "SUBMITTED" && incomingStatus === "ACTIVE");
+  const isDifferentAssignment = Boolean(
+    incomingAssignmentId &&
+      existing.assignmentId &&
+      existing.assignmentId !== incomingAssignmentId
+  );
+  const isFreshExamOrAssignment = isDifferentExam || isDifferentAssignment;
+  const isRetakeStart =
+    existing.status === "SUBMITTED" &&
+    (eventType === "SESSION_START" || incomingStatus === "ACTIVE");
+  const isNewAttemptCycle = isFreshExamOrAssignment || isRetakeStart;
+  const isSessionStart = eventType === "SESSION_START" || isRetakeStart;
 
-  // P1 Anti-Cheat: Không bao giờ cho phép SESSION_START xóa trạng thái DISQUALIFIED hoặc FORCE_SUBMIT
+  // P0-3 + P1 Anti-Cheat:
+  // - Trong cùng 1 bài thi/bài giao, SESSION_START (F5) không bao giờ được gỡ DISQUALIFIED / FORCE_SUBMIT.
+  // - Khi chuyển sang đề thi khác hoặc bài giao khác (isFreshExamOrAssignment), mở khóa & reset sạch cho bài mới.
   const isDisqualifiedLocked =
-    existing.status === "DISQUALIFIED" || existing.teacherAction === "FORCE_SUBMIT";
+    !isFreshExamOrAssignment &&
+    (existing.status === "DISQUALIFIED" || existing.teacherAction === "FORCE_SUBMIT");
 
   const status = isDisqualifiedLocked ? "DISQUALIFIED" : incomingStatus;
-  const shouldClearTeacherAction = isSessionStart && !isDisqualifiedLocked;
+  const shouldClearTeacherAction =
+    (isNewAttemptCycle || isSessionStart) && !isDisqualifiedLocked;
 
-  const violationsCount = isDifferentExam
+  const violationsCount = isNewAttemptCycle
     ? parsedViolations
     : Math.max(existing.violationsCount, parsedViolations);
-  const integrityScore = isDifferentExam
+  const integrityScore = isNewAttemptCycle
     ? parsedIntegrity
     : Math.min(existing.integrityScore, parsedIntegrity);
 
@@ -58,6 +84,8 @@ export function computeNextProctorState(params: {
     isDisqualifiedLocked,
     shouldClearTeacherAction,
     isDifferentExam,
+    isFreshExamOrAssignment,
+    isNewAttemptCycle,
     violationsCount,
     integrityScore,
   };
