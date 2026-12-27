@@ -1,4 +1,5 @@
 import { isValidStandardEmail, normalizeGmail } from "./auth-shared";
+import { CSV_UTF8_BOM, escapeCsvCell } from "./csv-escape";
 
 /**
  * CHEMVERSE VN — ENGINE NHẬP DANH SÁCH HỌC SINH HÀNG LOẠT QUA CSV (40–200 HS/LỚP)
@@ -400,17 +401,6 @@ export function parseStudentRosterCsv(rawCsvText: string): ParseStudentRosterRes
   };
 }
 
-function escapeCsvCell(value: string | null | undefined, sanitizeFormula = false): string {
-  let str = value === null || value === undefined ? "" : String(value);
-  if (sanitizeFormula && /^[=+\-@\t\r]/.test(str)) {
-    str = `'${str}`;
-  }
-  if (str.includes(",") || str.includes(";") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
 /**
  * Xuất file CSV mẫu (kèm UTF-8 BOM `\uFEFF` để mở trực tiếp trên Microsoft Excel không lỗi font tiếng Việt).
  */
@@ -423,11 +413,11 @@ export function buildSampleRosterCsv(): string {
   ];
 
   const lines = [
-    headers.join(","),
-    ...sampleRows.map((row) => row.map((cell) => escapeCsvCell(cell, false)).join(",")),
+    headers.map(escapeCsvCell).join(","),
+    ...sampleRows.map((row) => row.map(escapeCsvCell).join(",")),
   ];
 
-  return "\uFEFF" + lines.join("\r\n");
+  return CSV_UTF8_BOM + lines.join("\r\n");
 }
 
 /**
@@ -435,18 +425,18 @@ export function buildSampleRosterCsv(): string {
  */
 export function buildImportedCredentialsCsv(rows: ImportedCredentialRow[]): string {
   const headers = ["STT", "Họ và Tên", "Email Đăng Nhập", "Mật Khẩu Tạm Thời", "Trường Học"];
-  const lines = [headers.map((h) => escapeCsvCell(h, false)).join(",")];
+  const lines = [headers.map(escapeCsvCell).join(",")];
 
   rows.forEach((row, index) => {
     const cells = [
-      String(index + 1),
-      escapeCsvCell(row.fullName, true),
-      escapeCsvCell(row.email, false),
-      escapeCsvCell(row.tempPassword, false),
-      escapeCsvCell(row.school ?? "", true),
+      escapeCsvCell(index + 1),
+      escapeCsvCell(row.fullName),
+      escapeCsvCell(row.email),
+      escapeCsvCell(row.tempPassword),
+      escapeCsvCell(row.school ?? ""),
     ];
     lines.push(cells.join(","));
   });
 
-  return "\uFEFF" + lines.join("\r\n");
+  return CSV_UTF8_BOM + lines.join("\r\n");
 }
