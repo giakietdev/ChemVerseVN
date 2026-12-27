@@ -8,6 +8,7 @@ import {
   sanitizeGradingResultForHiddenAnswers,
   type QuestionGradingInput,
 } from "@/lib/exam-grading";
+import { buildShuffledExamView } from "@/lib/exam-shuffle";
 import {
   buildExamSubmissionScopeWhere,
   computeCanViewExamAnswers,
@@ -254,6 +255,8 @@ export async function GET(
           classroomId: assignedClassroomId,
           assignmentId: scopedAssignmentId,
           durationMinutes: exam.durationMinutes,
+          shuffleQuestions: assignmentInfo?.shuffleQuestions ?? false,
+          shuffleOptions: assignmentInfo?.shuffleOptions ?? false,
           now,
         })
       : null;
@@ -267,11 +270,37 @@ export async function GET(
       showAnswerAfterSubmit,
     });
 
-    const parsedQuestions = formatExamQuestionsForViewer(exam.questions, canViewAnswers);
+    const formattedQuestions = formatExamQuestionsForViewer(exam.questions, canViewAnswers);
+    const shouldApplyShuffle = Boolean(
+      isTakingExam &&
+        attempt?.shuffleSeed &&
+        (attempt.shuffleQuestions || attempt.shuffleOptions) &&
+        !canViewAnswers
+    );
+    const parsedQuestions = shouldApplyShuffle
+      ? buildShuffledExamView(formattedQuestions, {
+          seed: attempt!.shuffleSeed,
+          shuffleQuestions: attempt!.shuffleQuestions,
+          shuffleOptions: attempt!.shuffleOptions,
+        })
+      : formattedQuestions;
+
     const latestSubmission =
       !isRetakeMode && latestSubmissionRaw
         ? hydrateLatestSubmission(exam.questions, latestSubmissionRaw, canViewAnswers)
         : null;
+
+    const publicAttempt = attempt
+      ? {
+          id: attempt.id,
+          startedAt: attempt.startedAt,
+          expiresAt: attempt.expiresAt,
+          remainingSeconds: attempt.remainingSeconds,
+          serverNow: attempt.serverNow,
+          shuffleQuestions: attempt.shuffleQuestions,
+          shuffleOptions: attempt.shuffleOptions,
+        }
+      : null;
 
     return NextResponse.json({
       ok: true,
@@ -297,7 +326,7 @@ export async function GET(
         canViewAnswers,
         showAnswerAfterSubmit,
         isOverdueLocked,
-        attempt,
+        attempt: publicAttempt,
         latestSubmission,
         submissions:
           !isRetakeMode && latestSubmissionRaw

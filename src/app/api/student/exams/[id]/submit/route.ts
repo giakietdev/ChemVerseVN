@@ -11,7 +11,13 @@ import {
   gradeFullExam,
   sanitizeGradingResultForHiddenAnswers,
   type FullGradingResult,
+  type QuestionGradingInput,
 } from "@/lib/exam-grading";
+import {
+  canonicalizeSubmittedAnswers,
+  type ExamAnswersPayload,
+  type ShufflableQuestionBase,
+} from "@/lib/exam-shuffle";
 import {
   buildExamSubmissionScopeWhere,
   computeCanViewExamAnswers,
@@ -45,6 +51,56 @@ class AttemptAlreadySubmittedError extends Error {
   constructor() {
     super("EXAM_ATTEMPT_ALREADY_SUBMITTED");
   }
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("PAYLOAD_TOO_LARGE");
+  }
+}
+
+function prepareCanonicalAnswersForAttempt<Q extends QuestionGradingInput & ShufflableQuestionBase>(
+  questions: readonly Q[],
+  rawAnswers: unknown,
+  activeAttempt: {
+    shuffleSeed?: string | null;
+    shuffleQuestions?: boolean | null;
+    shuffleOptions?: boolean | null;
+  } | null
+): {
+  canonicalAnswers: ExamAnswersPayload;
+  answersJson: string;
+  wasShuffled: boolean;
+} {
+  const shuffleConfig = {
+    seed: activeAttempt?.shuffleSeed ?? null,
+    shuffleQuestions: Boolean(activeAttempt?.shuffleQuestions),
+    shuffleOptions: Boolean(activeAttempt?.shuffleOptions),
+  };
+  const wasShuffled = Boolean(
+    shuffleConfig.seed && (shuffleConfig.shuffleQuestions || shuffleConfig.shuffleOptions)
+  );
+  const rawAnswersPayload: ExamAnswersPayload =
+    rawAnswers && typeof rawAnswers === "object" && !Array.isArray(rawAnswers)
+      ? (rawAnswers as ExamAnswersPayload)
+      : {};
+  const canonicalAnswers = wasShuffled
+    ? canonicalizeSubmittedAnswers(questions, rawAnswersPayload, shuffleConfig)
+    : rawAnswersPayload;
+
+  const boundedCanonicalAnswers = serializeBoundedJson(
+    canonicalAnswers,
+    MAX_ANSWERS_JSON_BYTES
+  );
+  if (!boundedCanonicalAnswers.ok) {
+    throw new PayloadTooLargeError();
+  }
+
+  return {
+    canonicalAnswers,
+    answersJson: boundedCanonicalAnswers.json,
+    wasShuffled,
+  };
 }
 
 function buildSubmissionData(params: {
@@ -231,9 +287,6 @@ export async function POST(
     const examIdentifiers = Array.from(new Set([exam.id, exam.code, id]));
     const scopedAssignmentId = targetAssignment?.id ?? null;
 
-    // Chấm điểm chuẩn THPT 2025 với progressive scoring & AI Trap Detector
-    const rawGradingResult = gradeFullExam(exam.questions, answers || {});
-
     // Đối chiếu server-side LiveProctorSession để chống học sinh tự giả mạo violationsCount/integrityScore
     const serverProctorSessions = await prisma.liveProctorSession.findMany({
       where: {
@@ -276,6 +329,9 @@ export async function POST(
       attemptStartedAt,
       hadActiveAttempt,
       isAttemptDisqualified,
+      rawGradingResult,
+      canonicalAnswers,
+      wasShuffled,
     } = await prisma.$transaction(
       async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
@@ -339,14 +395,23 @@ export async function POST(
           serverTimeSpentSeconds = Math.min(timing.elapsedSeconds, maxAllowedDurationSeconds);
         }
 
+        const {
+          canonicalAnswers: canonicalizedAnswers,
+          answersJson: canonicalAnswersJson,
+          wasShuffled: attemptWasShuffled,
+        } = prepareCanonicalAnswersForAttempt(exam.questions, answers, activeAttempt);
+
+        // Chấm điểm chuẩn THPT 2025 trên bài làm đã quy chiếu về thứ tự gốc (canonical)
+        const gradingResult = gradeFullExam(exam.questions, canonicalizedAnswers);
+
         const submissionData = buildSubmissionData({
           examId: exam.id,
           userId: auth.user.id,
           classroomId: assignedClassroomId,
           assignmentId: scopedAssignmentId,
           startedAt,
-          answersJson: boundedAnswers.json,
-          rawGradingResult,
+          answersJson: canonicalAnswersJson,
+          rawGradingResult: gradingResult,
           timeSpentSeconds: serverTimeSpentSeconds,
           violationsCount: reconciledProctoring.violationsCount,
           integrityScore: reconciledProctoring.integrityScore,
@@ -372,6 +437,9 @@ export async function POST(
           attemptStartedAt: startedAt,
           hadActiveAttempt: Boolean(activeAttempt),
           isAttemptDisqualified: activeAttempt?.status === "DISQUALIFIED",
+          rawGradingResult: gradingResult,
+          canonicalAnswers: canonicalizedAnswers,
+          wasShuffled: attemptWasShuffled,
         };
       }
     );
@@ -485,6 +553,8 @@ export async function POST(
       ok: true,
       submissionId: submission.id,
       gradingResult: responseGradingResult,
+      canonicalAnswers,
+      wasShuffled,
       submittedAt: submission.submittedAt,
       canViewAnswers,
       showAnswerAfterSubmit,
@@ -495,6 +565,17 @@ export async function POST(
       xpAwarded,
     });
   } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "PAYLOAD_TOO_LARGE",
+          error: "Dữ liệu bài làm vượt quá giới hạn dung lượng cho phép (64KB).",
+        },
+        { status: 413 }
+      );
+    }
+
     if (error instanceof MaxAttemptsReachedError) {
       return NextResponse.json(
         {

@@ -50,6 +50,16 @@ export interface LatestSubmissionPayload {
   gradingResult: FullGradingResult;
 }
 
+export interface ExamAttemptMeta {
+  id: string;
+  startedAt: string;
+  expiresAt: string;
+  remainingSeconds: number;
+  serverNow: string;
+  shuffleQuestions?: boolean;
+  shuffleOptions?: boolean;
+}
+
 export interface ExamData {
   id: string;
   code: string;
@@ -67,6 +77,7 @@ export interface ExamData {
   canViewAnswers?: boolean;
   showAnswerAfterSubmit?: boolean;
   isOverdueLocked?: boolean;
+  attempt?: ExamAttemptMeta | null;
   latestSubmission?: LatestSubmissionPayload | null;
   submissions?: Array<Record<string, unknown>>;
 }

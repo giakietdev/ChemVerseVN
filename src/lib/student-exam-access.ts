@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { normalizeIntegrityScore } from "@/lib/exam-grading";
+import { generateShuffleSeed } from "@/lib/exam-shuffle";
 
 export interface ResolvedAssignmentInfo {
   id: string;
@@ -11,6 +12,8 @@ export interface ResolvedAssignmentInfo {
   dueDate: Date;
   allowLateSubmission: boolean;
   showAnswerAfterSubmit: boolean;
+  shuffleQuestions: boolean;
+  shuffleOptions: boolean;
   title: string;
 }
 
@@ -18,6 +21,7 @@ export interface StudentExamAccessInput {
   exam: {
     id: string;
     isPublished: boolean;
+    isDepartmentShared?: boolean;
     createdById: string | null;
   };
   user: {
@@ -52,6 +56,8 @@ const ASSIGNMENT_SELECT = {
   dueDate: true,
   allowLateSubmission: true,
   showAnswerAfterSubmit: true,
+  shuffleQuestions: true,
+  shuffleOptions: true,
   title: true,
 } as const;
 
@@ -70,6 +76,9 @@ export interface ExamAttemptPayload {
   expiresAt: string;
   remainingSeconds: number;
   serverNow: string;
+  shuffleSeed: string | null;
+  shuffleQuestions: boolean;
+  shuffleOptions: boolean;
 }
 
 export function computeServerAttemptTiming(params: {
@@ -114,6 +123,8 @@ export async function getOrCreateExamAttempt(params: {
   classroomId: string | null;
   assignmentId: string | null;
   durationMinutes: number;
+  shuffleQuestions?: boolean;
+  shuffleOptions?: boolean;
   now?: Date;
 }): Promise<ExamAttemptPayload> {
   const now = params.now ?? new Date();
@@ -143,6 +154,9 @@ export async function getOrCreateExamAttempt(params: {
       expiresAt: existing.expiresAt.toISOString(),
       remainingSeconds: timing.remainingSeconds,
       serverNow: now.toISOString(),
+      shuffleSeed: existing.shuffleSeed ?? null,
+      shuffleQuestions: Boolean(existing.shuffleQuestions),
+      shuffleOptions: Boolean(existing.shuffleOptions),
     };
   }
 
@@ -159,6 +173,11 @@ export async function getOrCreateExamAttempt(params: {
     });
   }
 
+  const shuffleQuestions = Boolean(params.shuffleQuestions);
+  const shuffleOptions = Boolean(params.shuffleOptions);
+  const shuffleSeed =
+    shuffleQuestions || shuffleOptions ? generateShuffleSeed() : null;
+
   const expiresAt = new Date(now.getTime() + durationMs);
   const created = await prisma.examAttempt.create({
     data: {
@@ -167,6 +186,9 @@ export async function getOrCreateExamAttempt(params: {
       classroomId,
       assignmentId,
       status: "IN_PROGRESS",
+      shuffleSeed,
+      shuffleQuestions,
+      shuffleOptions,
       startedAt: now,
       expiresAt,
     },
@@ -184,6 +206,9 @@ export async function getOrCreateExamAttempt(params: {
     expiresAt: created.expiresAt.toISOString(),
     remainingSeconds: timing.remainingSeconds,
     serverNow: now.toISOString(),
+    shuffleSeed: created.shuffleSeed ?? null,
+    shuffleQuestions: Boolean(created.shuffleQuestions),
+    shuffleOptions: Boolean(created.shuffleOptions),
   };
 }
 
@@ -191,11 +216,16 @@ export function canTeacherAccessExam(params: {
   role: string;
   userId: string;
   isPublished: boolean;
+  isDepartmentShared?: boolean;
   createdById: string | null;
 }): boolean {
   if (params.role === "ADMIN") return true;
   if (params.role === "TEACHER") {
-    return params.isPublished || params.createdById === params.userId;
+    return (
+      params.isPublished ||
+      Boolean(params.isDepartmentShared) ||
+      params.createdById === params.userId
+    );
   }
   return true;
 }
@@ -421,6 +451,7 @@ export async function resolveStudentExamAccess(
     role: user.role,
     userId: user.id,
     isPublished: exam.isPublished,
+    isDepartmentShared: exam.isDepartmentShared,
     createdById: exam.createdById,
   })) {
     return {

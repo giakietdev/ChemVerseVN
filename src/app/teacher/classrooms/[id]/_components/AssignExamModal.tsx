@@ -49,9 +49,10 @@ export function AssignExamModal({
   );
   const [allowLate, setAllowLate] = useState(true);
   const [showAnswers, setShowAnswers] = useState(true);
+  const [shuffleQuestions, setShuffleQuestions] = useState(true);
+  const [shuffleOptions, setShuffleOptions] = useState(true);
   const [assignMaxAttempts, setAssignMaxAttempts] = useState<number>(1);
-  const [assignGradingMethod, setAssignGradingMethod] =
-    useState<GradingMethod>("HIGHEST");
+  const [assignGradingMethod, setAssignGradingMethod] = useState<GradingMethod>("HIGHEST");
   const [assigning, setAssigning] = useState(false);
 
   useEffect(() => {
@@ -78,15 +79,13 @@ export function AssignExamModal({
           dueDate: new Date(assignDueDate).toISOString(),
           allowLateSubmission: allowLate,
           showAnswerAfterSubmit: showAnswers,
+          shuffleQuestions,
+          shuffleOptions,
           maxAttempts: Number(assignMaxAttempts),
           gradingMethod: assignGradingMethod,
         }),
       });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        message?: string;
-        error?: string;
-      };
+      const json = (await res.json()) as { ok?: boolean; message?: string; error?: string };
       if (json.ok) {
         onClose();
         showToast(json.message || "Đã giao đề kiểm tra cho lớp.");
@@ -95,10 +94,7 @@ export function AssignExamModal({
         showToast(json.error || "Không thể giao đề thi.", "error");
       }
     } catch (err: unknown) {
-      showToast(
-        getErrorMessage(err, "Lỗi kết nối khi giao đề kiểm tra."),
-        "error"
-      );
+      showToast(getErrorMessage(err, "Lỗi kết nối khi giao đề kiểm tra."), "error");
     } finally {
       setAssigning(false);
     }
@@ -354,9 +350,7 @@ export function AssignExamModal({
                 onChange={(e) => setAllowLate(e.target.checked)}
                 className="mt-0.5 rounded border-line-strong text-accent focus:ring-accent"
               />
-              <span>
-                Cho phép nộp bài sau hạn chót (hệ thống sẽ đánh dấu nộp muộn)
-              </span>
+              <span>Cho phép nộp bài sau hạn chót (hệ thống sẽ đánh dấu nộp muộn)</span>
             </label>
             <label className="flex items-start gap-2.5 cursor-pointer">
               <input
@@ -365,26 +359,35 @@ export function AssignExamModal({
                 onChange={(e) => setShowAnswers(e.target.checked)}
                 className="mt-0.5 rounded border-line-strong text-accent focus:ring-accent"
               />
+              <span>Cho phép học sinh xem lời giải chi tiết &amp; bẫy sai ngay sau khi nộp</span>
+            </label>
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={shuffleQuestions}
+                onChange={(e) => setShuffleQuestions(e.target.checked)}
+                className="mt-0.5 rounded border-line-strong text-accent focus:ring-accent"
+              />
+              <span>Trộn thứ tự câu hỏi trong từng Phần (I, II, III)</span>
+            </label>
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={shuffleOptions}
+                onChange={(e) => setShuffleOptions(e.target.checked)}
+                className="mt-0.5 rounded border-line-strong text-accent focus:ring-accent"
+              />
               <span>
-                Cho phép học sinh xem lời giải chi tiết &amp; bẫy sai ngay sau
-                khi nộp
+                Trộn thứ tự đáp án A/B/C/D Phần I (giữ nguyên mệnh đề a/b/c/d Phần II)
               </span>
             </label>
           </div>
 
           <div className="flex justify-end gap-2.5 pt-3 border-t border-line">
-            <button
-              type="button"
-              onClick={onClose}
-              className="btn-secondary text-sm"
-            >
+            <button type="button" onClick={onClose} className="btn-secondary text-sm">
               Hủy
             </button>
-            <button
-              type="submit"
-              disabled={assigning}
-              className="btn-primary text-sm"
-            >
+            <button type="submit" disabled={assigning} className="btn-primary text-sm">
               {assigning ? "Đang giao..." : "Xác nhận giao đề"}
             </button>
           </div>

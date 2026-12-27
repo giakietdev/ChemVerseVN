@@ -12,7 +12,10 @@ import {
 
 interface EditAssignmentModalProps {
   classroomId: string;
-  assignment: ClassroomAssignment;
+  assignment: ClassroomAssignment & {
+    shuffleQuestions?: boolean;
+    shuffleOptions?: boolean;
+  };
   onClose: () => void;
   onUpdated: () => Promise<void>;
   showToast: (message: string, tone?: ToastState["tone"]) => void;
@@ -40,6 +43,12 @@ export function EditAssignmentModal({
   const [editGradingMethod, setEditGradingMethod] = useState<GradingMethod>(
     assignment.gradingMethod === "LATEST" ? "LATEST" : "HIGHEST"
   );
+  const [editShuffleQuestions, setEditShuffleQuestions] = useState<boolean>(
+    assignment.shuffleQuestions ?? true
+  );
+  const [editShuffleOptions, setEditShuffleOptions] = useState<boolean>(
+    assignment.shuffleOptions ?? true
+  );
   const [savingDueDate, setSavingDueDate] = useState(false);
 
   const handleUpdateDueDate = async (e: React.FormEvent) => {
@@ -55,6 +64,8 @@ export function EditAssignmentModal({
           dueDate: new Date(newDueDate).toISOString(),
           maxAttempts: Number(editMaxAttempts),
           gradingMethod: editGradingMethod,
+          shuffleQuestions: editShuffleQuestions,
+          shuffleOptions: editShuffleOptions,
         }),
       });
       const json = (await res.json()) as { ok?: boolean; error?: string };
@@ -81,7 +92,7 @@ export function EditAssignmentModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="edit-assignment-modal-title"
-        className="max-w-md w-full p-6 rounded-2xl bg-surface border border-line shadow-lg space-y-4"
+        className="max-w-md w-full p-6 rounded-2xl bg-surface border border-line shadow-lg space-y-4 max-h-[90vh] overflow-y-auto"
       >
         <div className="flex items-center justify-between pb-3.5 border-b border-line">
           <div className="flex items-center gap-2 text-accent">
@@ -209,6 +220,29 @@ export function EditAssignmentModal({
                 <option value="LATEST">Lấy điểm lần nộp cuối</option>
               </select>
             </div>
+          </div>
+
+          <div className="space-y-2.5 text-sm text-ink-secondary pt-1">
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editShuffleQuestions}
+                onChange={(e) => setEditShuffleQuestions(e.target.checked)}
+                className="mt-0.5 rounded border-line-strong text-accent focus:ring-accent"
+              />
+              <span>Trộn thứ tự câu hỏi trong từng Phần (I, II, III)</span>
+            </label>
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editShuffleOptions}
+                onChange={(e) => setEditShuffleOptions(e.target.checked)}
+                className="mt-0.5 rounded border-line-strong text-accent focus:ring-accent"
+              />
+              <span>
+                Trộn thứ tự đáp án A/B/C/D Phần I (giữ nguyên mệnh đề a/b/c/d Phần II)
+              </span>
+            </label>
           </div>
 
           <div className="flex justify-end gap-2.5 pt-3 border-t border-line">

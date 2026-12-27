@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Send,
   ShieldCheck,
+  Shuffle,
 } from "lucide-react";
 import { type FullGradingResult } from "@/lib/exam-grading";
 import { formatExamTime, type ExamData } from "../_data/types";
@@ -75,6 +76,12 @@ export function ExamControlBar({
             <span className="text-xs text-ink-muted hidden sm:inline tabular-nums">
               {totalQuestions} câu • {exam.durationMinutes || 50} phút
             </span>
+            {!gradingResult && (exam.attempt?.shuffleQuestions || exam.attempt?.shuffleOptions) && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-subtle border border-line text-ink-secondary text-xs font-medium">
+                <Shuffle className="w-3 h-3 text-accent shrink-0" />
+                <span>Đã trộn đề chống nhìn bài</span>
+              </span>
+            )}
             {!gradingResult && (hasRestoredDraft || lastDraftSavedAt) && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-success-soft border border-success/25 text-success-ink text-xs font-medium tabular-nums">
                 <Check className="w-3 h-3 shrink-0" />

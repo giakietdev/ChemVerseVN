@@ -9,18 +9,6 @@ import { type ExamData, type ProctoringLogEntry } from "../_data/types";
 import { useExamDraftStorage, type ExamAnswerMaps } from "./useExamDraftStorage";
 import { useExamTimerAndBroadcast } from "./useExamTimerAndBroadcast";
 
-interface ExamAttemptMeta {
-  id: string;
-  startedAt: string;
-  expiresAt: string;
-  remainingSeconds: number;
-  serverNow: string;
-}
-
-type ExamDataWithAttempt = ExamData & {
-  attempt?: ExamAttemptMeta | null;
-};
-
 interface UseExamSessionOptions {
   examId: string;
   modeParam: string | null;
@@ -28,10 +16,18 @@ interface UseExamSessionOptions {
   queryAssignmentId: string | null;
 }
 
+interface RawAnswersShape {
+  part1?: Record<string, string>;
+  part2?: Record<string, Record<string, boolean>>;
+  part3?: Record<string, string | number>;
+}
+
 interface ExamSubmitResponse {
   ok?: boolean;
   error?: string;
   gradingResult?: FullGradingResult;
+  canonicalAnswers?: RawAnswersShape;
+  wasShuffled?: boolean;
   attemptsCount?: number;
   maxAttempts?: number;
   canRetake?: boolean;
@@ -40,20 +36,21 @@ interface ExamSubmitResponse {
   showAnswerAfterSubmit?: boolean;
 }
 
-function normalizeSubmissionAnswers(
-  sub: NonNullable<ExamData["latestSubmission"]>
-): ExamAnswerMaps {
-  const part1 =
-    sub.answers?.part1 && typeof sub.answers.part1 === "object" ? sub.answers.part1 : {};
-  const part2 =
-    sub.answers?.part2 && typeof sub.answers.part2 === "object" ? sub.answers.part2 : {};
-  const rawP3 =
-    sub.answers?.part3 && typeof sub.answers.part3 === "object" ? sub.answers.part3 : {};
+function normalizeAnswerPayload(raw?: RawAnswersShape | null): ExamAnswerMaps {
+  const part1 = raw?.part1 && typeof raw.part1 === "object" ? raw.part1 : {};
+  const part2 = raw?.part2 && typeof raw.part2 === "object" ? raw.part2 : {};
+  const rawP3 = raw?.part3 && typeof raw.part3 === "object" ? raw.part3 : {};
   const part3: Record<string, string> = {};
   for (const [k, v] of Object.entries(rawP3)) {
     part3[k] = v !== undefined && v !== null ? String(v) : "";
   }
   return { part1, part2, part3 };
+}
+
+function normalizeSubmissionAnswers(
+  sub: NonNullable<ExamData["latestSubmission"]>
+): ExamAnswerMaps {
+  return normalizeAnswerPayload(sub.answers);
 }
 
 function mergeSubmittedExamMeta(
@@ -91,7 +88,7 @@ export function useExamSession({
   const [activeClassroomId, setActiveClassroomId] = useState<string | null>(queryClassroomId);
   const [activeAttemptId, setActiveAttemptId] = useState<string | null>(null);
 
-  const [exam, setExam] = useState<ExamDataWithAttempt | null>(null);
+  const [exam, setExam] = useState<ExamData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -129,6 +126,7 @@ export function useExamSession({
     examId,
     userId: user?.id ?? null,
     assignmentId: effectiveAssignmentId,
+    attemptId: exam?.attempt?.id ?? activeAttemptId,
     exam,
     loading,
     hasGradingResult: Boolean(gradingResult),
@@ -165,7 +163,7 @@ export function useExamSession({
   );
 
   const applyLoadedExam = useCallback(
-    (loadedExam: ExamDataWithAttempt, effectiveMode: string | null) => {
+    (loadedExam: ExamData, effectiveMode: string | null) => {
       setExam(loadedExam);
       if (!queryClassroomId && loadedExam.assignedClassroomId) {
         setActiveClassroomId(loadedExam.assignedClassroomId);
@@ -223,7 +221,7 @@ export function useExamSession({
       setError(null);
       setSubmitError(null);
 
-      const res = await apiFetch<{ ok?: boolean; error?: string; exam?: ExamDataWithAttempt }>(
+      const res = await apiFetch<{ ok?: boolean; error?: string; exam?: ExamData }>(
         buildExamApiUrl(overrideMode),
         { signal: controller.signal }
       );
@@ -292,7 +290,7 @@ export function useExamSession({
     gradingResult,
   };
 
-  const refreshExamAnswersIfAllowed = useCallback(() => {
+  const refreshExamAfterSubmit = useCallback(() => {
     refreshAbortRef.current?.abort();
     const refreshController = new AbortController();
     refreshAbortRef.current = refreshController;
@@ -356,8 +354,16 @@ export function useExamSession({
           setGradingResult(json.gradingResult);
           setTimerRunning(false);
           clearDraft();
+          if (json.wasShuffled && json.canonicalAnswers) {
+            const normalized = normalizeAnswerPayload(json.canonicalAnswers);
+            setPart1Answers(normalized.part1);
+            setPart2Answers(normalized.part2);
+            setPart3Answers(normalized.part3);
+          }
           setExam((prev) => mergeSubmittedExamMeta(prev, json));
-          if (json.canViewAnswers) refreshExamAnswersIfAllowed();
+          if (json.canViewAnswers || json.wasShuffled) {
+            refreshExamAfterSubmit();
+          }
           clearRetakeQueryParam();
         } else {
           const msg = res.error || json?.error || "Không thể nộp bài thi. Vui lòng thử lại.";
@@ -369,7 +375,7 @@ export function useExamSession({
         setSubmitting(false);
       }
     },
-    [clearDraft, clearRetakeQueryParam, refreshExamAnswersIfAllowed]
+    [clearDraft, clearRetakeQueryParam, refreshExamAfterSubmit]
   );
 
   const handleAutoSubmitRef = useRef<() => void>(() => undefined);
