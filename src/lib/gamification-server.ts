@@ -1,5 +1,7 @@
+import crypto from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { getJwtSecret } from "@/lib/auth-shared";
 import {
   buildDailyQuestsWithCompletions,
   computeNextStreak,
@@ -33,6 +35,7 @@ export interface AwardStudentXpParams {
   amount: number;
   metadata?: Record<string, unknown>;
   now?: Date;
+  recordZeroForIdempotency?: boolean;
 }
 
 export interface AwardStudentXpResult {
@@ -109,11 +112,106 @@ function resolveActiveStreak(
   return 0;
 }
 
+const SOLO_BATTLE_TTL_MS = 15 * 60 * 1000;
+const SOLO_BATTLE_MIN_ELAPSED_MS = 8 * 1000;
+const SOLO_BATTLE_CLOCK_SKEW_MS = 5 * 1000;
+
+export function signSoloBattleToken(userId: string, now: Date = new Date()): string {
+  const issuedAt36 = Math.max(0, Math.floor(now.getTime())).toString(36);
+  const nonce = crypto.randomBytes(5).toString("hex");
+  const payload = `chembattle:solo:v1:${userId}:${issuedAt36}:${nonce}`;
+  const sig16 = crypto
+    .createHmac("sha256", getJwtSecret())
+    .update(payload)
+    .digest("hex")
+    .slice(0, 16);
+  return `solo_${issuedAt36}_${nonce}_${sig16}`;
+}
+
+export type VerifySoloBattleTokenResult =
+  | { ok: true; token: string; issuedAtMs: number; elapsedMs: number }
+  | {
+      ok: false;
+      code: "INVALID_BATTLE_SESSION" | "BATTLE_SESSION_EXPIRED" | "BATTLE_SUBMIT_TOO_FAST";
+      message: string;
+    };
+
+export function verifySoloBattleToken(
+  matchToken: string,
+  userId: string,
+  now: Date = new Date()
+): VerifySoloBattleTokenResult {
+  const trimmed = (matchToken || "").trim();
+  const match = /^solo_([0-9a-z]{4,12})_([0-9a-f]{8,16})_([0-9a-f]{16})$/.exec(trimmed);
+  if (!match) {
+    return {
+      ok: false,
+      code: "INVALID_BATTLE_SESSION",
+      message: "Phiên đấu ChemBattle Solo không hợp lệ hoặc thiếu chữ ký xác thực.",
+    };
+  }
+
+  const [, issuedAt36, nonce, providedSig] = match;
+  const issuedAtMs = Number.parseInt(issuedAt36, 36);
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
+    return {
+      ok: false,
+      code: "INVALID_BATTLE_SESSION",
+      message: "Phiên đấu ChemBattle Solo không hợp lệ.",
+    };
+  }
+
+  const payload = `chembattle:solo:v1:${userId}:${issuedAt36}:${nonce}`;
+  const expectedSig = crypto
+    .createHmac("sha256", getJwtSecret())
+    .update(payload)
+    .digest("hex")
+    .slice(0, 16);
+  const actualBuf = Buffer.from(providedSig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    return {
+      ok: false,
+      code: "INVALID_BATTLE_SESSION",
+      message: "Chữ ký phiên đấu ChemBattle Solo không khớp tài khoản hiện tại.",
+    };
+  }
+
+  const elapsedMs = now.getTime() - issuedAtMs;
+  if (elapsedMs < -SOLO_BATTLE_CLOCK_SKEW_MS || elapsedMs > SOLO_BATTLE_TTL_MS) {
+    return {
+      ok: false,
+      code: "BATTLE_SESSION_EXPIRED",
+      message: "Phiên đấu ChemBattle Solo đã hết hạn (quá 15 phút). Vui lòng bắt đầu trận mới.",
+    };
+  }
+
+  if (elapsedMs < SOLO_BATTLE_MIN_ELAPSED_MS) {
+    return {
+      ok: false,
+      code: "BATTLE_SUBMIT_TOO_FAST",
+      message: "Thời gian trận đấu quá ngắn để nhận điểm kinh nghiệm ChemBattle.",
+    };
+  }
+
+  return {
+    ok: true,
+    token: trimmed,
+    issuedAtMs,
+    elapsedMs,
+  };
+}
+
+function getVietnamDayStartUtc(dateKey: string): Date {
+  // Asia/Ho_Chi_Minh cố định UTC+07:00 (không DST): 00:00:00+07:00 -> mốc UTC đầu ngày VN
+  return new Date(`${dateKey}T00:00:00+07:00`);
+}
+
 /**
  * Khóa giao dịch theo userId bằng PostgreSQL transaction-scoped advisory lock
  * để tuần tự hóa mọi biến đổi XP / Streak / XpLedger, triệt tiêu race condition khi bấm nhanh 2 lần.
  */
-async function acquireUserXpLock(
+export async function acquireUserXpLock(
   tx: Prisma.TransactionClient,
   userId: string
 ): Promise<void> {
@@ -160,7 +258,7 @@ async function resolveCappedXpAmount(
   };
 }
 
-async function awardStudentXpInTx(
+export async function awardStudentXpInTx(
   tx: Prisma.TransactionClient,
   params: AwardStudentXpParams
 ): Promise<AwardStudentXpResult> {
@@ -170,20 +268,20 @@ async function awardStudentXpInTx(
 
   await acquireUserXpLock(tx, params.userId);
 
-  const [existingLedger, existingProfile] = await Promise.all([
-    tx.xpLedger.findUnique({
-      where: {
-        userId_sourceKey: {
-          userId: params.userId,
-          sourceKey: params.sourceKey,
-        },
+  // PM-011: thực thi tuần tự bên trong interactive transaction (tránh Promise.all trên 1 kết nối tx)
+  const existingLedger = await tx.xpLedger.findUnique({
+    where: {
+      userId_sourceKey: {
+        userId: params.userId,
+        sourceKey: params.sourceKey,
       },
-      select: { id: true },
-    }),
-    tx.studentGamification.findUnique({
-      where: { userId: params.userId },
-    }),
-  ]);
+    },
+    select: { id: true },
+  });
+
+  const existingProfile = await tx.studentGamification.findUnique({
+    where: { userId: params.userId },
+  });
 
   const baseProfile = {
     xp: existingProfile?.xp ?? DEFAULT_STARTING_XP,
@@ -230,8 +328,8 @@ async function awardStudentXpInTx(
     },
   });
 
-  // Không ghi dòng 0 XP vào XpLedger khi đã chạm trần ngày; streak vẫn được cập nhật hợp lệ.
-  if (effectiveAmount > 0) {
+  // Chỉ bỏ qua dòng 0 XP khi không yêu cầu khóa idempotency; với MISTAKE_BLITZ cần ghi 0 XP để chặn replay.
+  if (effectiveAmount > 0 || params.recordZeroForIdempotency) {
     await tx.xpLedger.create({
       data: {
         userId: params.userId,
@@ -295,6 +393,28 @@ export async function completeStudentDailyQuest(
 
     if (existingCompletion) {
       return { awarded: 0, alreadyDone: true };
+    }
+
+    if (questDef.id === "quest-ai") {
+      const dayStartUtc = getVietnamDayStartUtc(dateKey);
+      const userAiMessage = await tx.aiMessage.findFirst({
+        where: {
+          sender: "user",
+          createdAt: { gte: dayStartUtc },
+          conversation: {
+            userId,
+          },
+        },
+        select: { id: true },
+      });
+
+      if (!userAiMessage) {
+        throw new GamificationError(
+          "Bạn cần đặt ít nhất 1 câu hỏi cho Gia sư AI hôm nay trước khi nhận thưởng.",
+          400,
+          "QUEST_NOT_COMPLETED"
+        );
+      }
     }
 
     const awardResult = await awardStudentXpInTx(tx, {
