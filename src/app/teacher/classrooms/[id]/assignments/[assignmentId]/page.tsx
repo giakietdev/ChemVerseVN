@@ -240,6 +240,7 @@ export default function TeacherAssignmentAnalyticsPage({
         <AssignmentOverviewTab
           analytics={analytics}
           onSwitchToItems={() => setActiveTab("ITEMS")}
+          onRefreshAnalytics={fetchAnalytics}
         />
       ) : (
         <AssignmentItemAnalysisTab

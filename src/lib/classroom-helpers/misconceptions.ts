@@ -146,6 +146,7 @@ export async function computeClassroomMisconceptions(
         select: {
           id: true,
           examId: true,
+          createdAt: true,
           exam: {
             select: {
               id: true,
@@ -238,7 +239,11 @@ export async function computeClassroomMisconceptions(
 
       const isTeacherOwnedExam = asg.exam.createdById === classroom.teacherId;
       const joinedAtMs = memberJoinedAtMap.get(sub.userId) ?? Number.MAX_SAFE_INTEGER;
-      if (!isTeacherOwnedExam && sub.submittedAt.getTime() < joinedAtMs) {
+      const assignmentCreatedAtMs = asg.createdAt.getTime();
+      const minSubmittedAtMs = isTeacherOwnedExam
+        ? assignmentCreatedAtMs
+        : Math.max(joinedAtMs, assignmentCreatedAtMs);
+      if (sub.submittedAt.getTime() < minSubmittedAtMs) {
         continue;
       }
 
