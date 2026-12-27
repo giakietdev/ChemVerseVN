@@ -138,13 +138,18 @@ export async function GET(req: NextRequest) {
       orderBy: { joinedAt: "desc" },
     });
 
-    const gradebooksByClassroomId = await computeClassroomGradebooksBatch(
-      memberships.map((m) => m.classroomId)
-    );
+    const approvedClassroomIds = memberships
+      .filter((m) => m.status === "APPROVED")
+      .map((m) => m.classroomId);
+    const gradebooksByClassroomId = await computeClassroomGradebooksBatch(approvedClassroomIds);
 
     const enrichedClassrooms = memberships.map((m) => {
-      const gradebook = gradebooksByClassroomId.get(m.classroomId) ?? null;
-      const myRow = gradebook?.students.find((s) => s.studentId === auth.user.id) || null;
+      const isApproved = m.status === "APPROVED";
+      const gradebook = isApproved ? (gradebooksByClassroomId.get(m.classroomId) ?? null) : null;
+      const myRow =
+        isApproved && gradebook
+          ? gradebook.students.find((s) => s.studentId === auth.user.id) || null
+          : null;
 
       return {
         membershipId: m.id,
@@ -159,22 +164,30 @@ export async function GET(req: NextRequest) {
         isActive: m.classroom.isActive,
         isJoinLocked: m.classroom.isJoinLocked,
         createdAt: m.classroom.createdAt.toISOString(),
-        teacher: m.classroom.teacher,
-        stats: {
-          totalMembers: m.classroom._count.members,
-          assignmentCount: m.classroom._count.assignments,
-          announcementCount: m.classroom._count.announcements,
-        },
-        myProgress: myRow
+        teacher: isApproved
+          ? m.classroom.teacher
+          : {
+              id: m.classroom.teacher.id,
+              fullName: m.classroom.teacher.fullName,
+            },
+        stats: isApproved
           ? {
-              rank: myRow.rank,
-              totalStudents: gradebook?.students.length || 1,
-              completedAssignments: myRow.completedAssignments,
-              totalAssignments: myRow.totalAssignments,
-              completionRate: myRow.completionRate,
-              averageScore: myRow.averageScore,
+              totalMembers: m.classroom._count.members,
+              assignmentCount: m.classroom._count.assignments,
+              announcementCount: m.classroom._count.announcements,
             }
           : null,
+        myProgress:
+          isApproved && myRow
+            ? {
+                rank: myRow.rank,
+                totalStudents: gradebook?.students.length || 1,
+                completedAssignments: myRow.completedAssignments,
+                totalAssignments: myRow.totalAssignments,
+                completionRate: myRow.completionRate,
+                averageScore: myRow.averageScore,
+              }
+            : null,
       };
     });
 
@@ -194,98 +207,17 @@ export async function GET(req: NextRequest) {
 
 /**
  * POST /api/classrooms
- * - Nếu là TEACHER / ADMIN: Tạo lớp học mới (tự động sinh mã classCode 6 ký tự viết hoa duy nhất)
- * - Nếu là STUDENT (hoặc truyền action === "join"): Tham gia lớp học bằng mã classCode
+ * Chỉ dành cho TEACHER / ADMIN: Tạo lớp học mới (tự động sinh mã classCode 6 ký tự viết hoa duy nhất).
+ * Học sinh tham gia lớp bắt buộc đi qua `/api/classrooms/join` (có rate-limit).
  */
 export async function POST(req: NextRequest) {
-  const auth = await requireAuthenticatedApi(req, ["TEACHER", "STUDENT", "ADMIN"]);
+  const auth = await requireAuthenticatedApi(req, ["TEACHER", "ADMIN"]);
   if (!auth.ok) {
     return auth.response;
   }
 
   try {
     const body = await req.json();
-
-    // Hỗ trợ Học sinh gọi POST /api/classrooms để tham gia lớp bằng classCode
-    if (auth.user.role === "STUDENT" || body.action === "join") {
-      const rawCode = String(body.classCode || "")
-        .trim()
-        .toUpperCase();
-      if (!rawCode || rawCode.length !== 6) {
-        return NextResponse.json(
-          { ok: false, error: "Mã lớp học (classCode) phải gồm đúng 6 ký tự." },
-          { status: 400 }
-        );
-      }
-
-      const classroom = await prisma.classroom.findUnique({
-        where: { classCode: rawCode },
-        include: {
-          teacher: { select: { id: true, fullName: true, email: true } },
-        },
-      });
-
-      if (!classroom || !classroom.isActive) {
-        return NextResponse.json(
-          {
-            ok: false,
-            error: `Không tìm thấy lớp học đang hoạt động với mã "${rawCode}". Vui lòng kiểm tra lại mã lớp từ giáo viên.`,
-          },
-          { status: 404 }
-        );
-      }
-
-      const existingMember = await prisma.classroomMember.findUnique({
-        where: {
-          classroomId_studentId: {
-            classroomId: classroom.id,
-            studentId: auth.user.id,
-          },
-        },
-      });
-
-      if (existingMember) {
-        return NextResponse.json({
-          ok: true,
-          alreadyJoined: true,
-          membership: existingMember,
-          classroom,
-          message:
-            existingMember.status === "APPROVED"
-              ? `Bạn đã là thành viên chính thức của lớp "${classroom.name}".`
-              : `Yêu cầu tham gia lớp "${classroom.name}" của bạn đã được ghi nhận.`,
-        });
-      }
-
-      if (classroom.isJoinLocked) {
-        return NextResponse.json(
-          {
-            ok: false,
-            code: "CLASSROOM_JOIN_LOCKED",
-            error: "Giáo viên đã khóa mã tham gia của lớp này sau khi đủ sĩ số.",
-          },
-          { status: 403 }
-        );
-      }
-
-      // BẢO MẬT: Học sinh đăng ký tham gia lớp luôn luôn ở trạng thái PENDING chờ giáo viên duyệt
-      const desiredStatus = "PENDING";
-
-      const membership = await prisma.classroomMember.create({
-        data: {
-          classroomId: classroom.id,
-          studentId: auth.user.id,
-          status: desiredStatus,
-        },
-      });
-
-      return NextResponse.json({
-        ok: true,
-        membership,
-        classroom,
-        message: `Tham gia lớp "${classroom.name}" (Mã: ${classroom.classCode}) thành công!`,
-      });
-    }
 
     // Dành cho TEACHER / ADMIN: Tạo lớp học mới
     const name = String(body.name || "").trim();

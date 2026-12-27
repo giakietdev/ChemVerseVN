@@ -290,7 +290,7 @@ test.describe("Milestone 3 School-Ready Flows (Shuffle, Dept Bank, Lock, Analyti
           }
           if (clonedExamId) {
             await cleanupClient.context
-              .delete(`/api/teacher/exams/${clonedExamId}`)
+              .delete(`/api/teacher/my-exams?id=${clonedExamId}`)
               .catch(() => undefined);
           }
           await cleanupClient.dispose();

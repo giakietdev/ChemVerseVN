@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { reportServerException } from "@/lib/api-error";
 import bcrypt from "bcryptjs";
@@ -92,11 +93,16 @@ async function createAndEnrollNewStudents(params: {
 
   for (let i = 0; i < hashedRows.length; i += DB_BATCH_SIZE) {
     const batch = hashedRows.slice(i, i + DB_BATCH_SIZE);
+    const prepared = batch.map((item) => ({
+      ...item,
+      userId: crypto.randomUUID(),
+    }));
     try {
-      await prisma.$transaction(async (tx) => {
-        for (const { row, passwordHash } of batch) {
-          const newUser = await tx.user.create({
-            data: {
+      await prisma.$transaction(
+        async (tx) => {
+          await tx.user.createMany({
+            data: prepared.map(({ row, passwordHash, userId }) => ({
+              id: userId,
               email: row.email,
               passwordHash,
               fullName: row.fullName,
@@ -107,19 +113,19 @@ async function createAndEnrollNewStudents(params: {
               isLocked: false,
               school: row.school,
               phoneNumber: row.phoneNumber,
-            },
-            select: { id: true },
+            })),
           });
 
-          await tx.classroomMember.create({
-            data: {
+          await tx.classroomMember.createMany({
+            data: prepared.map(({ userId }) => ({
               classroomId: classroom.id,
-              studentId: newUser.id,
+              studentId: userId,
               status: ClassroomMemberStatus.APPROVED,
-            },
+            })),
           });
-        }
-      });
+        },
+        { timeout: 15_000, maxWait: 10_000 }
+      );
 
       for (const { row } of batch) {
         createdCount += 1;
