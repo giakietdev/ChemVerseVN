@@ -61,6 +61,13 @@ const ASSIGNMENT_SELECT = {
   title: true,
 } as const;
 
+const ASSIGNMENT_WITH_OWNER_SELECT = {
+  ...ASSIGNMENT_SELECT,
+  classroom: {
+    select: { teacherId: true },
+  },
+} as const;
+
 export const EXAM_SUBMIT_GRACE_SECONDS = 60;
 
 export interface ServerAttemptTiming {
@@ -117,51 +124,115 @@ export function buildExamSubmissionScopeWhere(params: {
   };
 }
 
+export function countConsumedClassroomAttempts(
+  submittedCount: number,
+  expiredCount: number
+): number {
+  const safeSubmitted = Number.isFinite(submittedCount) ? Math.max(0, Math.round(submittedCount)) : 0;
+  const safeExpired = Number.isFinite(expiredCount) ? Math.max(0, Math.round(expiredCount)) : 0;
+  return safeSubmitted + safeExpired;
+}
+
+export function countSubmittedExamAnswers(
+  answers:
+    | {
+        part1?: Record<string, unknown>;
+        part2?: Record<string, Record<string, unknown>>;
+        part3?: Record<string, unknown>;
+      }
+    | null
+    | undefined
+): number {
+  if (!answers || typeof answers !== "object") {
+    return 0;
+  }
+
+  let count = 0;
+
+  if (answers.part1 && typeof answers.part1 === "object" && !Array.isArray(answers.part1)) {
+    for (const val of Object.values(answers.part1)) {
+      if (typeof val === "string" && val.trim().length > 0) {
+        count += 1;
+      }
+    }
+  }
+
+  if (answers.part2 && typeof answers.part2 === "object" && !Array.isArray(answers.part2)) {
+    for (const subMap of Object.values(answers.part2)) {
+      if (!subMap || typeof subMap !== "object" || Array.isArray(subMap)) continue;
+      for (const subVal of Object.values(subMap)) {
+        if (typeof subVal === "boolean") {
+          count += 1;
+        }
+      }
+    }
+  }
+
+  if (answers.part3 && typeof answers.part3 === "object" && !Array.isArray(answers.part3)) {
+    for (const val of Object.values(answers.part3)) {
+      if (typeof val === "number" && Number.isFinite(val)) {
+        count += 1;
+      } else if (typeof val === "string" && val.trim().length > 0) {
+        count += 1;
+      }
+    }
+  }
+
+  return count;
+}
+
+function toExamAttemptPayload(
+  attempt: {
+    id: string;
+    startedAt: Date;
+    expiresAt: Date;
+    shuffleSeed: string | null;
+    shuffleQuestions: boolean;
+    shuffleOptions: boolean;
+  },
+  now: Date
+): ExamAttemptPayload {
+  const timing = computeServerAttemptTiming({
+    startedAt: attempt.startedAt,
+    expiresAt: attempt.expiresAt,
+    now,
+  });
+
+  return {
+    id: attempt.id,
+    startedAt: attempt.startedAt.toISOString(),
+    expiresAt: attempt.expiresAt.toISOString(),
+    remainingSeconds: timing.remainingSeconds,
+    serverNow: now.toISOString(),
+    shuffleSeed: attempt.shuffleSeed ?? null,
+    shuffleQuestions: Boolean(attempt.shuffleQuestions),
+    shuffleOptions: Boolean(attempt.shuffleOptions),
+  };
+}
+
 export async function getOrCreateExamAttempt(params: {
   examId: string;
   userId: string;
   classroomId: string | null;
   assignmentId: string | null;
   durationMinutes: number;
+  maxAttempts?: number;
   shuffleQuestions?: boolean;
   shuffleOptions?: boolean;
   now?: Date;
-}): Promise<ExamAttemptPayload> {
+}): Promise<ExamAttemptPayload | null> {
   const now = params.now ?? new Date();
   const assignmentId = params.assignmentId ?? null;
   const classroomId = params.classroomId ?? null;
   const durationMs = Math.max(1, params.durationMinutes || 50) * 60 * 1000;
+  const maxAttempts = params.maxAttempts ?? 0;
+  const attemptLockKey = `attempt:${params.examId}:${assignmentId ?? "practice"}:${params.userId}`;
 
-  const existing = await prisma.examAttempt.findFirst({
-    where: {
-      userId: params.userId,
-      examId: params.examId,
-      assignmentId,
-      status: "IN_PROGRESS",
-    },
-    orderBy: { startedAt: "desc" },
-  });
+  // Sequential awaits only inside interactive $transaction (PM-011)
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${attemptLockKey}))`;
 
-  if (existing && existing.expiresAt.getTime() > now.getTime()) {
-    const timing = computeServerAttemptTiming({
-      startedAt: existing.startedAt,
-      expiresAt: existing.expiresAt,
-      now,
-    });
-    return {
-      id: existing.id,
-      startedAt: existing.startedAt.toISOString(),
-      expiresAt: existing.expiresAt.toISOString(),
-      remainingSeconds: timing.remainingSeconds,
-      serverNow: now.toISOString(),
-      shuffleSeed: existing.shuffleSeed ?? null,
-      shuffleQuestions: Boolean(existing.shuffleQuestions),
-      shuffleOptions: Boolean(existing.shuffleOptions),
-    };
-  }
-
-  if (existing && existing.expiresAt.getTime() <= now.getTime()) {
-    await prisma.examAttempt.updateMany({
+    await tx.examAttempt.updateMany({
       where: {
         userId: params.userId,
         examId: params.examId,
@@ -171,45 +242,71 @@ export async function getOrCreateExamAttempt(params: {
       },
       data: { status: "EXPIRED" },
     });
-  }
 
-  const shuffleQuestions = Boolean(params.shuffleQuestions);
-  const shuffleOptions = Boolean(params.shuffleOptions);
-  const shuffleSeed =
-    shuffleQuestions || shuffleOptions ? generateShuffleSeed() : null;
+    const existing = await tx.examAttempt.findFirst({
+      where: {
+        userId: params.userId,
+        examId: params.examId,
+        assignmentId,
+        status: "IN_PROGRESS",
+        expiresAt: { gt: now },
+      },
+      orderBy: { startedAt: "desc" },
+    });
 
-  const expiresAt = new Date(now.getTime() + durationMs);
-  const created = await prisma.examAttempt.create({
-    data: {
-      examId: params.examId,
-      userId: params.userId,
-      classroomId,
-      assignmentId,
-      status: "IN_PROGRESS",
-      shuffleSeed,
-      shuffleQuestions,
-      shuffleOptions,
-      startedAt: now,
-      expiresAt,
-    },
+    if (existing) {
+      return toExamAttemptPayload(existing, now);
+    }
+
+    if (maxAttempts > 0) {
+      const submittedCount = await tx.examSubmission.count({
+        where: buildExamSubmissionScopeWhere({
+          examId: params.examId,
+          userId: params.userId,
+          assignmentId,
+        }),
+      });
+
+      const expiredCount =
+        typeof tx.examAttempt.count === "function"
+          ? await tx.examAttempt.count({
+              where: {
+                userId: params.userId,
+                examId: params.examId,
+                assignmentId,
+                status: "EXPIRED",
+              },
+            })
+          : 0;
+
+      if (countConsumedClassroomAttempts(submittedCount, expiredCount) >= maxAttempts) {
+        return null;
+      }
+    }
+
+    const shuffleQuestions = Boolean(params.shuffleQuestions);
+    const shuffleOptions = Boolean(params.shuffleOptions);
+    const shuffleSeed =
+      shuffleQuestions || shuffleOptions ? generateShuffleSeed() : null;
+
+    const expiresAt = new Date(now.getTime() + durationMs);
+    const created = await tx.examAttempt.create({
+      data: {
+        examId: params.examId,
+        userId: params.userId,
+        classroomId,
+        assignmentId,
+        status: "IN_PROGRESS",
+        shuffleSeed,
+        shuffleQuestions,
+        shuffleOptions,
+        startedAt: now,
+        expiresAt,
+      },
+    });
+
+    return toExamAttemptPayload(created, now);
   });
-
-  const timing = computeServerAttemptTiming({
-    startedAt: created.startedAt,
-    expiresAt: created.expiresAt,
-    now,
-  });
-
-  return {
-    id: created.id,
-    startedAt: created.startedAt.toISOString(),
-    expiresAt: created.expiresAt.toISOString(),
-    remainingSeconds: timing.remainingSeconds,
-    serverNow: now.toISOString(),
-    shuffleSeed: created.shuffleSeed ?? null,
-    shuffleQuestions: Boolean(created.shuffleQuestions),
-    shuffleOptions: Boolean(created.shuffleOptions),
-  };
 }
 
 export function canTeacherAccessExam(params: {
@@ -299,7 +396,12 @@ async function resolveExplicitAssignment(params: {
   assignmentIdParam: string | null;
   resolvedClassroomId: string | null;
 }): Promise<
-  | { ok: true; assignment: ResolvedAssignmentInfo | null; classroomId: string | null }
+  | {
+      ok: true;
+      assignment: ResolvedAssignmentInfo | null;
+      classroomId: string | null;
+      ownerTeacherId: string | null;
+    }
   | { ok: false; response: NextResponse }
 > {
   const { examId, assignmentIdParam, resolvedClassroomId } = params;
@@ -310,7 +412,7 @@ async function resolveExplicitAssignment(params: {
         examId,
         ...(resolvedClassroomId ? { classroomId: resolvedClassroomId } : {}),
       },
-      select: ASSIGNMENT_SELECT,
+      select: ASSIGNMENT_WITH_OWNER_SELECT,
     });
     if (!found) {
       return {
@@ -321,19 +423,39 @@ async function resolveExplicitAssignment(params: {
         ),
       };
     }
-    return { ok: true, assignment: found, classroomId: found.classroomId };
+    const { classroom, ...assignment } = found;
+    return {
+      ok: true,
+      assignment,
+      classroomId: found.classroomId,
+      ownerTeacherId: classroom?.teacherId ?? null,
+    };
   }
 
   if (resolvedClassroomId) {
     const found = await prisma.classroomAssignment.findFirst({
       where: { classroomId: resolvedClassroomId, examId },
-      select: ASSIGNMENT_SELECT,
+      select: ASSIGNMENT_WITH_OWNER_SELECT,
       orderBy: { createdAt: "desc" },
     });
-    return { ok: true, assignment: found, classroomId: resolvedClassroomId };
+    if (!found) {
+      return {
+        ok: true,
+        assignment: null,
+        classroomId: resolvedClassroomId,
+        ownerTeacherId: null,
+      };
+    }
+    const { classroom, ...assignment } = found;
+    return {
+      ok: true,
+      assignment,
+      classroomId: resolvedClassroomId,
+      ownerTeacherId: classroom?.teacherId ?? null,
+    };
   }
 
-  return { ok: true, assignment: null, classroomId: null };
+  return { ok: true, assignment: null, classroomId: null, ownerTeacherId: null };
 }
 
 async function resolveStudentRoleAccess(params: {
@@ -489,6 +611,23 @@ export async function resolveStudentExamAccess(
   });
   if (!assignmentRes.ok) {
     return assignmentRes;
+  }
+
+  // P1-6: Chặn IDOR assignmentId chéo giáo viên ngay cả khi client bỏ trống classroomId
+  const assignmentOwnerTeacherId =
+    assignmentRes.ownerTeacherId ?? classroomRes.classroom?.teacherId ?? null;
+  if (
+    isTeacher &&
+    assignmentRes.assignment &&
+    assignmentOwnerTeacherId !== user.id
+  ) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { ok: false, error: "Bạn không có quyền truy cập bài kiểm tra của lớp học khác." },
+        { status: 403 }
+      ),
+    };
   }
 
   if (!isAdmin && !isTeacher) {

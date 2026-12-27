@@ -10,19 +10,24 @@ import { awardStudentXp } from "@/lib/gamification-server";
 import { recordExamSubmissionMistakes } from "@/lib/student-mistakes";
 import {
   gradeFullExam,
+  sanitizeCanonicalShortAnswers,
   sanitizeGradingResultForHiddenAnswers,
   type FullGradingResult,
   type QuestionGradingInput,
 } from "@/lib/exam-grading";
 import {
   canonicalizeSubmittedAnswers,
+  remapSanitizedGradingToShuffledView,
   type ExamAnswersPayload,
+  type ExamShuffleConfig,
   type ShufflableQuestionBase,
 } from "@/lib/exam-shuffle";
 import {
   buildExamSubmissionScopeWhere,
   computeCanViewExamAnswers,
   computeServerAttemptTiming,
+  countConsumedClassroomAttempts,
+  countSubmittedExamAnswers,
   EXAM_SUBMIT_GRACE_SECONDS,
   reconcileProctoringMetrics,
   resolveStudentExamAccess,
@@ -54,6 +59,18 @@ class AttemptAlreadySubmittedError extends Error {
   }
 }
 
+class InvalidAttemptError extends Error {
+  constructor() {
+    super("INVALID_EXAM_ATTEMPT");
+  }
+}
+
+class AttemptRequiredError extends Error {
+  constructor() {
+    super("EXAM_ATTEMPT_REQUIRED");
+  }
+}
+
 class PayloadTooLargeError extends Error {
   constructor() {
     super("PAYLOAD_TOO_LARGE");
@@ -72,8 +89,9 @@ function prepareCanonicalAnswersForAttempt<Q extends QuestionGradingInput & Shuf
   canonicalAnswers: ExamAnswersPayload;
   answersJson: string;
   wasShuffled: boolean;
+  shuffleConfig: ExamShuffleConfig;
 } {
-  const shuffleConfig = {
+  const shuffleConfig: ExamShuffleConfig = {
     seed: activeAttempt?.shuffleSeed ?? null,
     shuffleQuestions: Boolean(activeAttempt?.shuffleQuestions),
     shuffleOptions: Boolean(activeAttempt?.shuffleOptions),
@@ -85,9 +103,17 @@ function prepareCanonicalAnswersForAttempt<Q extends QuestionGradingInput & Shuf
     rawAnswers && typeof rawAnswers === "object" && !Array.isArray(rawAnswers)
       ? (rawAnswers as ExamAnswersPayload)
       : {};
-  const canonicalAnswers = wasShuffled
+  const rawCanonical = wasShuffled
     ? canonicalizeSubmittedAnswers(questions, rawAnswersPayload, shuffleConfig)
     : rawAnswersPayload;
+
+  // P1-3: Chặn chuỗi văn bản bất hợp lệ/quấy rối ở Phần III trước khi lưu DB & chấm điểm
+  const canonicalAnswers: ExamAnswersPayload = {
+    ...rawCanonical,
+    ...(rawCanonical.part3 !== undefined
+      ? { part3: sanitizeCanonicalShortAnswers(rawCanonical.part3) }
+      : {}),
+  };
 
   const boundedCanonicalAnswers = serializeBoundedJson(
     canonicalAnswers,
@@ -101,6 +127,7 @@ function prepareCanonicalAnswersForAttempt<Q extends QuestionGradingInput & Shuf
     canonicalAnswers,
     answersJson: boundedCanonicalAnswers.json,
     wasShuffled,
+    shuffleConfig,
   };
 }
 
@@ -154,7 +181,7 @@ function buildSubmissionData(params: {
 function computePostSubmitMeta(params: {
   isTeacherOrAdmin: boolean;
   targetAssignment: ResolvedAssignmentInfo | null;
-  newAttemptsCount: number;
+  newConsumedAttempts: number;
   now: Date;
 }) {
   const maxAttempts = params.targetAssignment ? (params.targetAssignment.maxAttempts ?? 1) : 0;
@@ -164,11 +191,11 @@ function computePostSubmitMeta(params: {
     params.now <= params.targetAssignment.dueDate;
   const canRetake =
     params.isTeacherOrAdmin ||
-    (withinDueWindow && (maxAttempts === 0 || params.newAttemptsCount < maxAttempts));
+    (withinDueWindow && (maxAttempts === 0 || params.newConsumedAttempts < maxAttempts));
   const remainingAttempts =
     !params.targetAssignment || maxAttempts === 0
       ? null
-      : Math.max(0, maxAttempts - params.newAttemptsCount);
+      : Math.max(0, maxAttempts - params.newConsumedAttempts);
 
   return { maxAttempts, canRetake, remainingAttempts };
 }
@@ -288,13 +315,17 @@ export async function POST(
     const examIdentifiers = Array.from(new Set([exam.id, exam.code, id]));
     const scopedAssignmentId = targetAssignment?.id ?? null;
 
+    const proctorAssignmentFilter = scopedAssignmentId
+      ? { OR: [{ assignmentId: scopedAssignmentId }, { assignmentId: null }] }
+      : {};
+
     // Đối chiếu server-side LiveProctorSession để chống học sinh tự giả mạo violationsCount/integrityScore
     const serverProctorSessions = await prisma.liveProctorSession.findMany({
       where: {
         examId: { in: examIdentifiers },
         studentId: auth.user.id,
         ...(assignedClassroomId ? { classroomId: assignedClassroomId } : {}),
-        ...(scopedAssignmentId ? { assignmentId: scopedAssignmentId } : {}),
+        ...proctorAssignmentFilter,
       },
       select: {
         violationsCount: true,
@@ -320,166 +351,260 @@ export async function POST(
       assignmentId: scopedAssignmentId,
     });
 
-    // P0-6 + P1-1: Khóa advisory theo (examId, assignmentId|practice, userId) trong $transaction
+    // P0-1 + P0-6 + P1-5: Khóa advisory theo (examId, assignmentId|practice, userId) trong $transaction
     const lockKey = `${exam.id}:${scopedAssignmentId ?? "practice"}:${auth.user.id}`;
     const maxAllowedDurationSeconds = (exam.durationMinutes || 50) * 60 + EXAM_SUBMIT_GRACE_SECONDS;
+
+    const txResult = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+
+      const activeAttempt = attemptIdParam
+        ? await tx.examAttempt.findFirst({
+            where: {
+              id: attemptIdParam,
+              userId: auth.user.id,
+              examId: exam.id,
+              assignmentId: scopedAssignmentId,
+            },
+          })
+        : await tx.examAttempt.findFirst({
+            where: {
+              userId: auth.user.id,
+              examId: exam.id,
+              assignmentId: scopedAssignmentId,
+              OR: [
+                { status: "IN_PROGRESS" },
+                { status: "DISQUALIFIED", submissionId: null },
+              ],
+            },
+            orderBy: { startedAt: "desc" },
+          });
+
+      if (!isTeacherOrAdmin && attemptIdParam && !activeAttempt) {
+        throw new InvalidAttemptError();
+      }
+
+      let serverTimeSpentSeconds = 0;
+      let startedAt = now;
+      const isAttemptDisqualified = activeAttempt?.status === "DISQUALIFIED";
+
+      if (activeAttempt) {
+        if (activeAttempt.status === "SUBMITTED" || activeAttempt.submissionId !== null) {
+          throw new AttemptAlreadySubmittedError();
+        }
+
+        if (
+          !isTeacherOrAdmin &&
+          (activeAttempt.status === "EXPIRED" || activeAttempt.status === "WAIVED")
+        ) {
+          throw new AttemptExpiredError();
+        }
+
+        const timing = computeServerAttemptTiming({
+          startedAt: activeAttempt.startedAt,
+          expiresAt: activeAttempt.expiresAt,
+          now,
+          graceSeconds: EXAM_SUBMIT_GRACE_SECONDS,
+        });
+
+        // P0-1: Commit EXPIRED ra khỏi $transaction trước khi trả 403 (KHÔNG throw để tránh Postgres rollback)
+        if (!isTeacherOrAdmin && activeAttempt.status === "IN_PROGRESS" && timing.isBeyondGrace) {
+          await tx.examAttempt.update({
+            where: { id: activeAttempt.id },
+            data: { status: "EXPIRED" },
+          });
+          return { expired: true as const };
+        }
+
+        startedAt = activeAttempt.startedAt;
+        serverTimeSpentSeconds = Math.min(timing.elapsedSeconds, maxAllowedDurationSeconds);
+      }
+
+      const existingCount = await tx.examSubmission.count({
+        where: submissionScopeWhere,
+      });
+
+      const expiredAttemptsCount =
+        !isTeacherOrAdmin &&
+        targetAssignment &&
+        targetAssignment.maxAttempts > 0 &&
+        typeof tx.examAttempt.count === "function"
+          ? await tx.examAttempt.count({
+              where: {
+                examId: exam.id,
+                userId: auth.user.id,
+                assignmentId: scopedAssignmentId,
+                status: "EXPIRED",
+              },
+            })
+          : 0;
+
+      if (
+        !isTeacherOrAdmin &&
+        targetAssignment &&
+        targetAssignment.maxAttempts > 0 &&
+        countConsumedClassroomAttempts(existingCount, expiredAttemptsCount) >=
+          targetAssignment.maxAttempts
+      ) {
+        throw new MaxAttemptsReachedError(targetAssignment.maxAttempts);
+      }
+
+      if (!isTeacherOrAdmin && !activeAttempt) {
+        throw new AttemptRequiredError();
+      }
+
+      const {
+        canonicalAnswers: canonicalizedAnswers,
+        answersJson: canonicalAnswersJson,
+        wasShuffled: attemptWasShuffled,
+        shuffleConfig: attemptShuffleConfig,
+      } = prepareCanonicalAnswersForAttempt(exam.questions, answers, activeAttempt);
+
+      // Chấm điểm chuẩn THPT 2025 trên bài làm đã quy chiếu về thứ tự gốc (canonical)
+      const gradingResult = gradeFullExam(exam.questions, canonicalizedAnswers);
+
+      const submissionData = buildSubmissionData({
+        examId: exam.id,
+        userId: auth.user.id,
+        classroomId: assignedClassroomId,
+        assignmentId: scopedAssignmentId,
+        startedAt,
+        answersJson: canonicalAnswersJson,
+        rawGradingResult: gradingResult,
+        timeSpentSeconds: serverTimeSpentSeconds,
+        violationsCount: reconciledProctoring.violationsCount,
+        integrityScore: reconciledProctoring.integrityScore,
+        proctoringLogJson: boundedProctoringLogJson,
+      });
+
+      const created = await tx.examSubmission.create({ data: submissionData });
+
+      if (activeAttempt) {
+        await tx.examAttempt.update({
+          where: { id: activeAttempt.id },
+          data: {
+            status: isAttemptDisqualified ? "DISQUALIFIED" : "SUBMITTED",
+            submittedAt: now,
+            submissionId: created.id,
+          },
+        });
+      }
+
+      // P1-5: Đóng sạch mọi ExamAttempt IN_PROGRESS mồ côi khác trong cùng phạm vi
+      if (typeof tx.examAttempt.updateMany === "function") {
+        await tx.examAttempt.updateMany({
+          where: {
+            examId: exam.id,
+            userId: auth.user.id,
+            assignmentId: scopedAssignmentId,
+            status: "IN_PROGRESS",
+            ...(activeAttempt ? { id: { not: activeAttempt.id } } : {}),
+          },
+          data: {
+            status: "WAIVED",
+          },
+        });
+      }
+
+      return {
+        expired: false as const,
+        submission: created,
+        pastSubmissionsCount: existingCount,
+        pastExpiredAttemptsCount: expiredAttemptsCount,
+        attemptStartedAt: startedAt,
+        hadActiveAttempt: Boolean(activeAttempt),
+        isAttemptDisqualified,
+        rawGradingResult: gradingResult,
+        canonicalAnswers: canonicalizedAnswers,
+        wasShuffled: attemptWasShuffled,
+        shuffleConfig: attemptShuffleConfig,
+      };
+    });
+
+    if (txResult.expired) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "EXAM_ATTEMPT_EXPIRED",
+          error: "Thời gian làm bài thi đã hết quá thời hạn ân hạn nộp bài.",
+        },
+        { status: 403 }
+      );
+    }
 
     const {
       submission,
       pastSubmissionsCount,
+      pastExpiredAttemptsCount,
       attemptStartedAt,
       hadActiveAttempt,
       isAttemptDisqualified,
       rawGradingResult,
       canonicalAnswers,
       wasShuffled,
-    } = await prisma.$transaction(
-      async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+      shuffleConfig,
+    } = txResult;
 
-        const existingCount = await tx.examSubmission.count({
-          where: submissionScopeWhere,
-        });
-
-        if (
-          !isTeacherOrAdmin &&
-          targetAssignment &&
-          targetAssignment.maxAttempts > 0 &&
-          existingCount >= targetAssignment.maxAttempts
-        ) {
-          throw new MaxAttemptsReachedError(targetAssignment.maxAttempts);
-        }
-
-        const activeAttempt = attemptIdParam
-          ? await tx.examAttempt.findFirst({
-              where: {
-                id: attemptIdParam,
-                userId: auth.user.id,
-                examId: exam.id,
-                assignmentId: scopedAssignmentId,
-              },
-            })
-          : await tx.examAttempt.findFirst({
-              where: {
-                userId: auth.user.id,
-                examId: exam.id,
-                assignmentId: scopedAssignmentId,
-                status: "IN_PROGRESS",
-              },
-              orderBy: { startedAt: "desc" },
-            });
-
-        let serverTimeSpentSeconds = 0;
-        let startedAt = now;
-
-        if (activeAttempt) {
-          if (activeAttempt.status === "SUBMITTED") {
-            throw new AttemptAlreadySubmittedError();
-          }
-
-          const timing = computeServerAttemptTiming({
-            startedAt: activeAttempt.startedAt,
-            expiresAt: activeAttempt.expiresAt,
-            now,
-            graceSeconds: EXAM_SUBMIT_GRACE_SECONDS,
-          });
-
-          if (!isTeacherOrAdmin && timing.isBeyondGrace) {
-            await tx.examAttempt.update({
-              where: { id: activeAttempt.id },
-              data: { status: "EXPIRED" },
-            });
-            throw new AttemptExpiredError();
-          }
-
-          startedAt = activeAttempt.startedAt;
-          serverTimeSpentSeconds = Math.min(timing.elapsedSeconds, maxAllowedDurationSeconds);
-        }
-
-        const {
-          canonicalAnswers: canonicalizedAnswers,
-          answersJson: canonicalAnswersJson,
-          wasShuffled: attemptWasShuffled,
-        } = prepareCanonicalAnswersForAttempt(exam.questions, answers, activeAttempt);
-
-        // Chấm điểm chuẩn THPT 2025 trên bài làm đã quy chiếu về thứ tự gốc (canonical)
-        const gradingResult = gradeFullExam(exam.questions, canonicalizedAnswers);
-
-        const submissionData = buildSubmissionData({
-          examId: exam.id,
-          userId: auth.user.id,
-          classroomId: assignedClassroomId,
-          assignmentId: scopedAssignmentId,
-          startedAt,
-          answersJson: canonicalAnswersJson,
-          rawGradingResult: gradingResult,
-          timeSpentSeconds: serverTimeSpentSeconds,
-          violationsCount: reconciledProctoring.violationsCount,
-          integrityScore: reconciledProctoring.integrityScore,
-          proctoringLogJson: boundedProctoringLogJson,
-        });
-
-        const created = await tx.examSubmission.create({ data: submissionData });
-
-        if (activeAttempt) {
-          await tx.examAttempt.update({
-            where: { id: activeAttempt.id },
-            data: {
-              status: "SUBMITTED",
-              submittedAt: now,
-              submissionId: created.id,
-            },
-          });
-        }
-
-        return {
-          submission: created,
-          pastSubmissionsCount: existingCount,
-          attemptStartedAt: startedAt,
-          hadActiveAttempt: Boolean(activeAttempt),
-          isAttemptDisqualified: activeAttempt?.status === "DISQUALIFIED",
-          rawGradingResult: gradingResult,
-          canonicalAnswers: canonicalizedAnswers,
-          wasShuffled: attemptWasShuffled,
-        };
-      }
-    );
-
-    // Cập nhật trạng thái phiên giám sát trực tiếp thành SUBMITTED (không ghi đè DISQUALIFIED)
-    // đồng thời thu hồi & xóa ảnh snapshot Blob ngay lập tức
+    // P0-3: Cập nhật trạng thái phiên giám sát trực tiếp & thu hồi sạch ảnh Blob
+    // (KHÔNG lọc theo createdAt vì 1 row LiveProctorSession được tái sử dụng qua nhiều đề thi;
+    // vẫn xóa ảnh Blob và tắt cameraActive kể cả với phiên DISQUALIFIED nhưng giữ nguyên status DISQUALIFIED)
     const proctorScopeWhere = {
       examId: { in: examIdentifiers },
       studentId: auth.user.id,
       ...(assignedClassroomId ? { classroomId: assignedClassroomId } : {}),
-      ...(scopedAssignmentId ? { assignmentId: scopedAssignmentId } : {}),
-      status: { notIn: ["SUBMITTED", "DISQUALIFIED"] },
-      createdAt: { gte: new Date(attemptStartedAt.getTime() - 60_000) },
+      ...proctorAssignmentFilter,
     };
 
     try {
-      const activeProctorRows = await prisma.liveProctorSession.findMany({
+      const matchedProctorRows = await prisma.liveProctorSession.findMany({
         where: proctorScopeWhere,
-        select: { id: true, latestSnapshot: true },
+        select: { id: true, status: true, latestSnapshot: true, cameraActive: true },
       });
 
-      if (activeProctorRows.length > 0) {
-        const snapshotUrls = activeProctorRows
+      if (matchedProctorRows.length > 0) {
+        const snapshotUrls = matchedProctorRows
           .map((row) => row.latestSnapshot)
           .filter((u): u is string => typeof u === "string" && u.length > 0);
 
-        await prisma.liveProctorSession.updateMany({
-          where: {
-            id: { in: activeProctorRows.map((row) => row.id) },
-            status: { notIn: ["SUBMITTED", "DISQUALIFIED"] },
-          },
-          data: {
-            status: "SUBMITTED",
-            cameraActive: false,
-            latestSnapshot: null,
-            teacherAction: null,
-            teacherMessage: null,
-          },
-        });
+        const nonTerminalIds = matchedProctorRows
+          .filter((row) => row.status !== "SUBMITTED" && row.status !== "DISQUALIFIED")
+          .map((row) => row.id);
+
+        if (nonTerminalIds.length > 0) {
+          await prisma.liveProctorSession.updateMany({
+            where: {
+              id: { in: nonTerminalIds },
+              status: { notIn: ["SUBMITTED", "DISQUALIFIED"] },
+            },
+            data: {
+              status: "SUBMITTED",
+              cameraActive: false,
+              latestSnapshot: null,
+              teacherAction: null,
+              teacherMessage: null,
+            },
+          });
+        }
+
+        const terminalWithMediaIds = matchedProctorRows
+          .filter(
+            (row) =>
+              (row.status === "DISQUALIFIED" || row.status === "SUBMITTED") &&
+              (row.cameraActive || Boolean(row.latestSnapshot))
+          )
+          .map((row) => row.id);
+
+        if (terminalWithMediaIds.length > 0) {
+          await prisma.liveProctorSession.updateMany({
+            where: {
+              id: { in: terminalWithMediaIds },
+            },
+            data: {
+              cameraActive: false,
+              latestSnapshot: null,
+            },
+          });
+        }
 
         if (snapshotUrls.length > 0) {
           scheduleBackgroundTask(() => deleteProctorSnapshots(snapshotUrls));
@@ -506,14 +631,19 @@ export async function POST(
         );
     const isDisqualified = isAttemptDisqualified || hasDisqualifiedSession;
 
+    // P2-2: Chống farm nộp trắng 0 câu nhận 50 XP nền
+    const submittedAnswerCount = countSubmittedExamAnswers(canonicalAnswers);
+    const examXpAmount =
+      submittedAnswerCount === 0 ? 0 : calculateExamSubmitXp(rawGradingResult.totalScore);
+
     let xpAwarded = 0;
-    if (!isDisqualified) {
+    if (!isDisqualified && examXpAmount > 0) {
       try {
         const xpResult = await awardStudentXp({
           userId: auth.user.id,
           sourceType: "EXAM_SUBMIT",
           sourceKey: `exam:${submission.id}`,
-          amount: calculateExamSubmitXp(rawGradingResult.totalScore),
+          amount: examXpAmount,
           metadata: {
             examId: exam.id,
             submissionId: submission.id,
@@ -559,15 +689,29 @@ export async function POST(
       }
     }
 
-    const responseGradingResult = canViewAnswers
+    const sanitizedGradingResult = canViewAnswers
       ? rawGradingResult
       : sanitizeGradingResultForHiddenAnswers(rawGradingResult);
 
+    // P0-2: Khi ẩn đáp án trên đề trộn, giữ nguyên key theo thứ tự hiển thị trộn & không trả canonicalAnswers
+    const responseGradingResult =
+      !canViewAnswers && wasShuffled
+        ? remapSanitizedGradingToShuffledView(
+            exam.questions,
+            sanitizedGradingResult,
+            shuffleConfig
+          )
+        : sanitizedGradingResult;
+
     const newAttemptsCount = pastSubmissionsCount + 1;
+    const newConsumedAttempts = countConsumedClassroomAttempts(
+      newAttemptsCount,
+      pastExpiredAttemptsCount
+    );
     const { maxAttempts, canRetake, remainingAttempts } = computePostSubmitMeta({
       isTeacherOrAdmin,
       targetAssignment,
-      newAttemptsCount,
+      newConsumedAttempts,
       now,
     });
 
@@ -575,7 +719,7 @@ export async function POST(
       ok: true,
       submissionId: submission.id,
       gradingResult: responseGradingResult,
-      canonicalAnswers,
+      canonicalAnswers: canViewAnswers ? canonicalAnswers : null,
       wasShuffled,
       submittedAt: submission.submittedAt,
       canViewAnswers,
@@ -595,6 +739,28 @@ export async function POST(
           error: "Dữ liệu bài làm vượt quá giới hạn dung lượng cho phép (64KB).",
         },
         { status: 413 }
+      );
+    }
+
+    if (error instanceof InvalidAttemptError) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "INVALID_EXAM_ATTEMPT",
+          error: "Mã lượt làm bài thi không hợp lệ hoặc không thuộc phiên thi của bạn.",
+        },
+        { status: 400 }
+      );
+    }
+
+    if (error instanceof AttemptRequiredError) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "EXAM_ATTEMPT_REQUIRED",
+          error: "Bạn cần mở đề thi hợp lệ trước khi nộp bài.",
+        },
+        { status: 403 }
       );
     }
 

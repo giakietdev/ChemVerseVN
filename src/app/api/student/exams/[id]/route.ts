@@ -8,10 +8,16 @@ import {
   sanitizeGradingResultForHiddenAnswers,
   type QuestionGradingInput,
 } from "@/lib/exam-grading";
-import { buildShuffledExamView } from "@/lib/exam-shuffle";
+import {
+  buildShuffledExamView,
+  mapCanonicalAnswersToShuffledView,
+  remapSanitizedGradingToShuffledView,
+  type ExamShuffleConfig,
+} from "@/lib/exam-shuffle";
 import {
   buildExamSubmissionScopeWhere,
   computeCanViewExamAnswers,
+  countConsumedClassroomAttempts,
   getOrCreateExamAttempt,
   resolveStudentExamAccess,
 } from "@/lib/student-exam-access";
@@ -101,11 +107,12 @@ function hydrateLatestSubmission(
     violationsCount: number;
     integrityScore: number;
   },
-  canViewAnswers: boolean
+  canViewAnswers: boolean,
+  reviewShuffleConfig?: ExamShuffleConfig | null
 ) {
   let parsedAnswers: {
     part1?: Record<string, string>;
-    part2?: Record<string, Record<string, boolean>>;
+    part2?: Record<string, Record<string, boolean | null | undefined>>;
     part3?: Record<string, string | number>;
   } = {};
 
@@ -122,9 +129,23 @@ function hydrateLatestSubmission(
   }
 
   const rawGrading = gradeFullExam(questions, parsedAnswers);
-  const hydratedGrading = canViewAnswers
+  const baseGrading = canViewAnswers
     ? rawGrading
     : sanitizeGradingResultForHiddenAnswers(rawGrading);
+
+  const shouldRemapReview = Boolean(
+    !canViewAnswers &&
+      reviewShuffleConfig?.seed &&
+      (reviewShuffleConfig.shuffleQuestions || reviewShuffleConfig.shuffleOptions)
+  );
+
+  const displayAnswers = shouldRemapReview
+    ? mapCanonicalAnswersToShuffledView(questions, parsedAnswers, reviewShuffleConfig!)
+    : parsedAnswers;
+
+  const hydratedGrading = shouldRemapReview
+    ? remapSanitizedGradingToShuffledView(questions, baseGrading, reviewShuffleConfig!)
+    : baseGrading;
 
   return {
     id: latestSubmissionRaw.id,
@@ -133,10 +154,10 @@ function hydrateLatestSubmission(
     violationsCount: latestSubmissionRaw.violationsCount,
     integrityScore: latestSubmissionRaw.integrityScore,
     answers: {
-      part1: parsedAnswers.part1 || {},
-      part2: parsedAnswers.part2 || {},
+      part1: displayAnswers.part1 || {},
+      part2: displayAnswers.part2 || {},
       part3: Object.fromEntries(
-        Object.entries(parsedAnswers.part3 || {}).map(([k, v]) => [k, v ?? ""])
+        Object.entries(displayAnswers.part3 || {}).map(([k, v]) => [k, v ?? ""])
       ),
     },
     gradingResult: hydratedGrading,
@@ -151,11 +172,16 @@ function computeAttemptMeta(params: {
     dueDate: Date;
   } | null;
   attemptsCount: number;
+  expiredAttemptsCount: number;
   now: Date;
 }) {
-  const { role, assignmentInfo, attemptsCount, now } = params;
+  const { role, assignmentInfo, attemptsCount, expiredAttemptsCount, now } = params;
   const isTeacherOrAdmin = role === "TEACHER" || role === "ADMIN";
   const maxAttempts = assignmentInfo ? (assignmentInfo.maxAttempts ?? 1) : 0;
+  const consumedAttempts =
+    !isTeacherOrAdmin && maxAttempts > 0
+      ? countConsumedClassroomAttempts(attemptsCount, expiredAttemptsCount)
+      : attemptsCount;
   const isOverdueLocked = Boolean(
     !isTeacherOrAdmin &&
       assignmentInfo &&
@@ -163,11 +189,11 @@ function computeAttemptMeta(params: {
       now > assignmentInfo.dueDate
   );
   const canRetake =
-    !isOverdueLocked && (!assignmentInfo || maxAttempts === 0 || attemptsCount < maxAttempts);
+    !isOverdueLocked && (!assignmentInfo || maxAttempts === 0 || consumedAttempts < maxAttempts);
   const remainingAttempts =
-    !assignmentInfo || maxAttempts === 0 ? null : Math.max(0, maxAttempts - attemptsCount);
+    !assignmentInfo || maxAttempts === 0 ? null : Math.max(0, maxAttempts - consumedAttempts);
 
-  return { maxAttempts, isOverdueLocked, canRetake, remainingAttempts };
+  return { maxAttempts, consumedAttempts, isOverdueLocked, canRetake, remainingAttempts };
 }
 
 export async function GET(
@@ -225,27 +251,44 @@ export async function GET(
       assignmentId: scopedAssignmentId,
     });
 
-    const [attemptsCount, latestSubmissionRaw] = await Promise.all([
+    const [attemptsCount, expiredAttemptsCount, latestSubmissionRaw] = await Promise.all([
       prisma.examSubmission.count({
         where: submissionScopeWhere,
       }),
+      typeof prisma.examAttempt.count === "function"
+        ? prisma.examAttempt.count({
+            where: {
+              examId: exam.id,
+              userId: auth.user.id,
+              assignmentId: scopedAssignmentId,
+              OR: [
+                { status: "EXPIRED" },
+                { status: "IN_PROGRESS", expiresAt: { lte: now } },
+              ],
+            },
+          })
+        : Promise.resolve(0),
       prisma.examSubmission.findFirst({
         where: submissionScopeWhere,
         orderBy: { submittedAt: "desc" },
       }),
     ]);
 
-    const { maxAttempts, isOverdueLocked, canRetake, remainingAttempts } = computeAttemptMeta({
+    const isTeacherOrAdmin = auth.user.role === "TEACHER" || auth.user.role === "ADMIN";
+    const initialAttemptMeta = computeAttemptMeta({
       role: auth.user.role,
       assignmentInfo,
       attemptsCount,
+      expiredAttemptsCount,
       now,
     });
+    const { maxAttempts, consumedAttempts, isOverdueLocked } = initialAttemptMeta;
+    let { canRetake, remainingAttempts } = initialAttemptMeta;
     const isRetakeMode = mode === "retake";
 
-    const isTakingExam =
+    const wantsToTakeExam =
       !isOverdueLocked &&
-      ((!latestSubmissionRaw && (maxAttempts === 0 || attemptsCount < maxAttempts)) ||
+      ((!latestSubmissionRaw && (maxAttempts === 0 || consumedAttempts < maxAttempts)) ||
         (isRetakeMode && canRetake));
 
     const canViewAnswers = computeCanViewExamAnswers({
@@ -257,37 +300,75 @@ export async function GET(
       showAnswerAfterSubmit,
     });
 
-    const attempt = isTakingExam
+    const attempt = wantsToTakeExam
       ? await getOrCreateExamAttempt({
           examId: exam.id,
           userId: auth.user.id,
           classroomId: assignedClassroomId,
           assignmentId: scopedAssignmentId,
           durationMinutes: exam.durationMinutes,
+          maxAttempts: !isTeacherOrAdmin && assignmentInfo ? maxAttempts : 0,
           shuffleQuestions: !canViewAnswers && Boolean(assignmentInfo?.shuffleQuestions),
           shuffleOptions: !canViewAnswers && Boolean(assignmentInfo?.shuffleOptions),
           now,
         })
       : null;
 
+    if (wantsToTakeExam && !attempt) {
+      canRetake = false;
+      remainingAttempts = 0;
+    }
+
+    const isTakingExam = Boolean(wantsToTakeExam && attempt);
+
+    const submittedAttemptForReview =
+      !isTakingExam && !isRetakeMode && !canViewAnswers && latestSubmissionRaw
+        ? await prisma.examAttempt.findUnique({
+            where: { submissionId: latestSubmissionRaw.id },
+            select: {
+              shuffleSeed: true,
+              shuffleQuestions: true,
+              shuffleOptions: true,
+            },
+          })
+        : null;
+
+    const reviewShuffleConfig: ExamShuffleConfig | null =
+      submittedAttemptForReview?.shuffleSeed &&
+      (submittedAttemptForReview.shuffleQuestions || submittedAttemptForReview.shuffleOptions)
+        ? {
+            seed: submittedAttemptForReview.shuffleSeed,
+            shuffleQuestions: Boolean(submittedAttemptForReview.shuffleQuestions),
+            shuffleOptions: Boolean(submittedAttemptForReview.shuffleOptions),
+          }
+        : null;
+
     const formattedQuestions = formatExamQuestionsForViewer(exam.questions, canViewAnswers);
-    const shouldApplyShuffle = Boolean(
+    const shouldApplyActiveShuffle = Boolean(
       isTakingExam &&
         attempt?.shuffleSeed &&
         (attempt.shuffleQuestions || attempt.shuffleOptions) &&
         !canViewAnswers
     );
-    const parsedQuestions = shouldApplyShuffle
+
+    const parsedQuestions = shouldApplyActiveShuffle
       ? buildShuffledExamView(formattedQuestions, {
           seed: attempt!.shuffleSeed,
           shuffleQuestions: attempt!.shuffleQuestions,
           shuffleOptions: attempt!.shuffleOptions,
         })
-      : formattedQuestions;
+      : reviewShuffleConfig
+        ? buildShuffledExamView(formattedQuestions, reviewShuffleConfig)
+        : formattedQuestions;
 
     const latestSubmission =
       !isRetakeMode && latestSubmissionRaw
-        ? hydrateLatestSubmission(exam.questions, latestSubmissionRaw, canViewAnswers)
+        ? hydrateLatestSubmission(
+            exam.questions,
+            latestSubmissionRaw,
+            canViewAnswers,
+            reviewShuffleConfig
+          )
         : null;
 
     const publicAttempt = attempt
@@ -297,8 +378,8 @@ export async function GET(
           expiresAt: attempt.expiresAt,
           remainingSeconds: attempt.remainingSeconds,
           serverNow: attempt.serverNow,
-          shuffleQuestions: shouldApplyShuffle && attempt.shuffleQuestions,
-          shuffleOptions: shouldApplyShuffle && attempt.shuffleOptions,
+          shuffleQuestions: shouldApplyActiveShuffle && attempt.shuffleQuestions,
+          shuffleOptions: shouldApplyActiveShuffle && attempt.shuffleOptions,
         }
       : null;
 
