@@ -1,11 +1,25 @@
+import crypto from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { getJwtSecret } from "@/lib/auth-shared";
+import {
+  getHiddenAnswerExamIdsForStudent,
+  resolveBlockedAnswerExamIds,
+} from "@/lib/exam-answer-visibility";
 import {
   evaluateShortAnswer,
   type FullGradingResult,
   type TrueFalseStatement,
 } from "@/lib/exam-grading";
-import { calculateMistakeBlitzXp, getVietnamDateKey } from "@/lib/gamification";
-import { awardStudentXp } from "@/lib/gamification-server";
+import {
+  calculateMistakeBlitzXp,
+  DEFAULT_STARTING_XP,
+  getVietnamDateKey,
+} from "@/lib/gamification";
+import {
+  acquireUserXpLock,
+  awardStudentXpInTx,
+} from "@/lib/gamification-server";
 
 export class MistakeServiceError extends Error {
   readonly status: number;
@@ -24,6 +38,89 @@ export type ValidSubKey = "" | "a" | "b" | "c" | "d";
 export type StatementSubKey = "a" | "b" | "c" | "d";
 
 const STATEMENT_KEYS: ReadonlySet<string> = new Set(["a", "b", "c", "d"]);
+const BLITZ_SESSION_TTL_MS = 15 * 60 * 1000;
+const BLITZ_SESSION_CLOCK_SKEW_MS = 5 * 1000;
+
+export type VerifyBlitzSessionResult =
+  | { ok: true; issuedAtMs: number; elapsedMs: number }
+  | {
+      ok: false;
+      code: "INVALID_SESSION_ID" | "BLITZ_SESSION_EXPIRED";
+      message: string;
+    };
+
+/**
+ * Ký mã phiên Blitz 60s bằng HMAC-SHA256 gắn chặt với `userId` và thời điểm phát hành:
+ * định dạng `b1_<issuedAt36>_<nonce>_<sig16>`.
+ */
+export function signBlitzSessionId(userId: string, now: Date = new Date()): string {
+  const issuedAt36 = Math.max(0, Math.floor(now.getTime())).toString(36);
+  const nonce = crypto.randomBytes(5).toString("hex");
+  const payload = `blitz:v1:${userId}:${issuedAt36}:${nonce}`;
+  const sig16 = crypto
+    .createHmac("sha256", getJwtSecret())
+    .update(payload)
+    .digest("hex")
+    .slice(0, 16);
+  return `b1_${issuedAt36}_${nonce}_${sig16}`;
+}
+
+export function verifyBlitzSessionId(
+  sessionId: string,
+  userId: string,
+  now: Date = new Date()
+): VerifyBlitzSessionResult {
+  const trimmed = (sessionId || "").trim();
+  const match = /^b1_([0-9a-z]{4,12})_([0-9a-f]{8,16})_([0-9a-f]{16})$/.exec(trimmed);
+  if (!match) {
+    return {
+      ok: false,
+      code: "INVALID_SESSION_ID",
+      message: "Mã phiên Blitz 60s không hợp lệ hoặc đã bị chỉnh sửa.",
+    };
+  }
+
+  const [, issuedAt36, nonce, providedSig] = match;
+  const issuedAtMs = Number.parseInt(issuedAt36, 36);
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
+    return {
+      ok: false,
+      code: "INVALID_SESSION_ID",
+      message: "Mã phiên Blitz 60s không hợp lệ.",
+    };
+  }
+
+  const payload = `blitz:v1:${userId}:${issuedAt36}:${nonce}`;
+  const expectedSig = crypto
+    .createHmac("sha256", getJwtSecret())
+    .update(payload)
+    .digest("hex")
+    .slice(0, 16);
+  const actualBuf = Buffer.from(providedSig, "utf8");
+  const expectedBuf = Buffer.from(expectedSig, "utf8");
+  if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    return {
+      ok: false,
+      code: "INVALID_SESSION_ID",
+      message: "Chữ ký phiên Blitz 60s không khớp tài khoản hiện tại.",
+    };
+  }
+
+  const elapsedMs = now.getTime() - issuedAtMs;
+  if (elapsedMs < -BLITZ_SESSION_CLOCK_SKEW_MS || elapsedMs > BLITZ_SESSION_TTL_MS) {
+    return {
+      ok: false,
+      code: "BLITZ_SESSION_EXPIRED",
+      message: "Phiên Blitz 60s đã hết hạn (quá 15 phút). Vui lòng bắt đầu lượt mới.",
+    };
+  }
+
+  return {
+    ok: true,
+    issuedAtMs,
+    elapsedMs: Math.max(0, elapsedMs),
+  };
+}
 
 export interface MistakeQuestionInput {
   id: string;
@@ -313,9 +410,11 @@ export async function recordExamSubmissionMistakes(
     return { recorded: 0 };
   }
 
-  const delegate = (
-    prisma as unknown as { studentMistake?: { upsert?: typeof prisma.studentMistake.upsert } }
-  ).studentMistake;
+  const prismaLike = prisma as unknown as {
+    studentMistake?: { upsert?: typeof prisma.studentMistake.upsert };
+    $executeRaw?: typeof prisma.$executeRaw;
+  };
+  const delegate = prismaLike.studentMistake;
 
   if (typeof delegate?.upsert !== "function") return { recorded: 0 };
 
@@ -323,6 +422,70 @@ export async function recordExamSubmissionMistakes(
   if (entries.length === 0) return { recorded: 0 };
 
   const now = params.now ?? new Date();
+
+  // P1-4A: Gom toàn bộ bản ghi lỗi sai thành 1 câu lệnh PostgreSQL bulk upsert duy nhất (giảm N round-trips -> 1 query)
+  if (typeof prismaLike.$executeRaw === "function") {
+    const ids = entries.map(() => crypto.randomUUID());
+    const questionIds = entries.map((e) => e.questionId);
+    const subKeys = entries.map((e) => e.subKey);
+    const topicIds = entries.map((e) => e.topicId);
+    const examIds = entries.map((e) => e.examId);
+    const lastWrongAnswers = entries.map((e) => e.lastWrongAnswer);
+
+    await prismaLike.$executeRaw`
+      INSERT INTO "StudentMistake" (
+        "id",
+        "userId",
+        "questionId",
+        "subKey",
+        "topicId",
+        "examId",
+        "wrongCount",
+        "consecutiveRight",
+        "status",
+        "lastWrongAnswer",
+        "lastWrongAt",
+        "createdAt",
+        "updatedAt"
+      )
+      SELECT
+        t."id",
+        ${params.userId},
+        t."questionId",
+        t."subKey",
+        t."topicId",
+        t."examId",
+        1,
+        0,
+        'ACTIVE',
+        t."lastWrongAnswer",
+        ${now},
+        ${now},
+        ${now}
+      FROM unnest(
+        ${ids}::text[],
+        ${questionIds}::text[],
+        ${subKeys}::text[],
+        ${topicIds}::text[],
+        ${examIds}::text[],
+        ${lastWrongAnswers}::text[]
+      ) AS t("id", "questionId", "subKey", "topicId", "examId", "lastWrongAnswer")
+      ON CONFLICT ("userId", "questionId", "subKey")
+      DO UPDATE SET
+        "topicId" = COALESCE(EXCLUDED."topicId", "StudentMistake"."topicId"),
+        "examId" = COALESCE(EXCLUDED."examId", "StudentMistake"."examId"),
+        "wrongCount" = "StudentMistake"."wrongCount" + 1,
+        "consecutiveRight" = 0,
+        "status" = 'ACTIVE',
+        "lastWrongAnswer" = EXCLUDED."lastWrongAnswer",
+        "lastWrongAt" = EXCLUDED."lastWrongAt",
+        "masteredAt" = NULL,
+        "updatedAt" = EXCLUDED."updatedAt"
+    `;
+
+    return { recorded: entries.length };
+  }
+
   for (const entry of entries) {
     await delegate.upsert({
       where: {
@@ -358,45 +521,6 @@ export async function recordExamSubmissionMistakes(
   }
 
   return { recorded: entries.length };
-}
-
-async function resolveBlockedUnpublishedExamIds(
-  userId: string,
-  examCandidates: Array<{ id: string; isPublished: boolean }>
-): Promise<Set<string>> {
-  const unpublishedIds = Array.from(
-    new Set(examCandidates.filter((e) => !e.isPublished).map((e) => e.id))
-  );
-  if (unpublishedIds.length === 0) return new Set<string>();
-
-  const [assignments, submissions] = await Promise.all([
-    prisma.classroomAssignment.findMany({
-      where: {
-        examId: { in: unpublishedIds },
-        classroom: { members: { some: { studentId: userId, status: "APPROVED" } } },
-      },
-      select: { examId: true, showAnswerAfterSubmit: true },
-    }),
-    prisma.examSubmission.findMany({
-      where: { userId, examId: { in: unpublishedIds } },
-      select: { examId: true },
-    }),
-  ]);
-
-  const hidden = new Set<string>();
-  const allowed = new Set<string>();
-  for (const a of assignments) {
-    if (a.showAnswerAfterSubmit === false) hidden.add(a.examId);
-    else allowed.add(a.examId);
-  }
-  const submitted = new Set(submissions.map((s) => s.examId));
-  const blocked = new Set<string>();
-  for (const examId of unpublishedIds) {
-    if (hidden.has(examId) || !allowed.has(examId) || !submitted.has(examId)) {
-      blocked.add(examId);
-    }
-  }
-  return blocked;
 }
 
 interface RawMistakeTopic {
@@ -463,7 +587,8 @@ function serializeSafeMistakeRow(row: RawSafeMistakeRow): SafeStudentMistakeItem
     cognitiveLevel: row.question.cognitiveLevel,
     stem: row.question.stem,
     options: row.question.type === "MULTIPLE_CHOICE" ? parseOptionsSafe(row.question.optionsJson) : null,
-    statement: stmt && subKey ? { key: subKey as StatementSubKey, text: stmt.text, trapExplanation: stmt.trapExplanation ?? null } : null,
+    // P1-1: Ẩn trapExplanation khỏi danh sách GET /mistakes (chỉ trả sau khi học sinh nộp bài ở POST /review)
+    statement: stmt && subKey ? { key: subKey as StatementSubKey, text: stmt.text, trapExplanation: null } : null,
     shortAnswerUnit: row.question.shortAnswerUnit ?? null,
     wrongCount: row.wrongCount,
     consecutiveRight: row.consecutiveRight,
@@ -500,9 +625,14 @@ export async function getSafeStudentMistakes(
     },
   });
 
-  const examCandidates = rawRows.map((r) => r.question.exam).filter((e): e is NonNullable<typeof e> => Boolean(e));
-  const blockedExamIds = await resolveBlockedUnpublishedExamIds(userId, examCandidates);
-  const safeRows = rawRows.filter((row) => !(row.question.exam && !row.question.exam.isPublished && blockedExamIds.has(row.question.exam.id)));
+  const candidateExamIds = rawRows
+    .map((r) => r.question.exam?.id ?? r.examId)
+    .filter((id): id is string => Boolean(id));
+  const blockedExamIds = await resolveBlockedAnswerExamIds(userId, candidateExamIds);
+  const safeRows = rawRows.filter((row) => {
+    const eid = row.question.exam?.id ?? row.examId;
+    return !(eid && blockedExamIds.has(eid));
+  });
 
   const topicBuckets = new Map<string, { id: string; title: string; grade: number; elementSymbol: string; activeCount: number; totalCount: number }>();
   let activeCount = 0;
@@ -597,36 +727,45 @@ export async function buildMistakeBlitzDeck(
   const limit = Math.min(12, Math.max(1, options?.limit ?? 12));
   const wantedTopicId = options?.topicId?.trim() || null;
 
-  const activeMistakes = await prisma.studentMistake.findMany({
-    where: {
-      userId,
-      status: "ACTIVE",
-      ...(wantedTopicId ? { topicId: wantedTopicId } : {}),
-      question: { type: "TRUE_FALSE_GROUP" },
-    },
-    orderBy: [{ wrongCount: "desc" }, { lastWrongAt: "desc" }],
-    take: limit * 2,
-    include: {
-      topic: { select: { id: true, title: true, grade: true } },
-      question: {
-        select: {
-          id: true, stem: true, statementsJson: true, explanation: true, topicId: true,
-          topic: { select: { id: true, title: true, grade: true } },
-          exam: { select: { id: true, isPublished: true } },
+  const [activeMistakes, hiddenExamIds] = await Promise.all([
+    prisma.studentMistake.findMany({
+      where: {
+        userId,
+        status: "ACTIVE",
+        ...(wantedTopicId ? { topicId: wantedTopicId } : {}),
+        question: { type: "TRUE_FALSE_GROUP" },
+      },
+      orderBy: [{ wrongCount: "desc" }, { lastWrongAt: "desc" }],
+      take: limit * 2,
+      include: {
+        topic: { select: { id: true, title: true, grade: true } },
+        question: {
+          select: {
+            id: true, stem: true, statementsJson: true, explanation: true, topicId: true,
+            topic: { select: { id: true, title: true, grade: true } },
+            exam: { select: { id: true, isPublished: true } },
+          },
         },
       },
-    },
-  });
+    }),
+    getHiddenAnswerExamIdsForStudent(userId),
+  ]);
 
-  const examCandidates = activeMistakes.map((m) => m.question.exam).filter((e): e is NonNullable<typeof e> => Boolean(e));
-  const blockedExamIds = await resolveBlockedUnpublishedExamIds(userId, examCandidates);
+  const candidateExamIds = activeMistakes
+    .map((m) => m.question.exam?.id ?? m.examId)
+    .filter((id): id is string => Boolean(id));
+  const blockedExamIds = await resolveBlockedAnswerExamIds(userId, candidateExamIds);
+  for (const hiddenId of hiddenExamIds) {
+    blockedExamIds.add(hiddenId);
+  }
 
   const deck: BlitzDeckItem[] = [];
   const seen = new Set<string>();
 
   for (const m of activeMistakes) {
     if (deck.length >= limit) break;
-    if (m.question.exam && !m.question.exam.isPublished && blockedExamIds.has(m.question.exam.id)) continue;
+    const eid = m.question.exam?.id ?? m.examId;
+    if (eid && blockedExamIds.has(eid)) continue;
     const subKey = normalizeStatementSubKey(m.subKey);
     const dedupeKey = subKey ? `${m.questionId}:${subKey}` : "";
     if (!subKey || seen.has(dedupeKey)) continue;
@@ -654,11 +793,15 @@ export async function buildMistakeBlitzDeck(
 
   const fromMistakeCount = deck.length;
   if (deck.length < limit) {
+    const hiddenIds = Array.from(hiddenExamIds);
     const publicQuestions = await prisma.question.findMany({
       where: {
         type: "TRUE_FALSE_GROUP",
         ...(wantedTopicId ? { topicId: wantedTopicId } : {}),
-        exam: { isPublished: true },
+        exam: {
+          isPublished: true,
+          ...(hiddenIds.length > 0 ? { id: { notIn: hiddenIds } } : {}),
+        },
       },
       orderBy: [{ createdAt: "desc" }],
       take: 24,
@@ -670,7 +813,7 @@ export async function buildMistakeBlitzDeck(
     deck.push(...collectPublicBlitzTopUpItems(publicQuestions, seen, limit - deck.length));
   }
 
-  const sessionId = `b${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const sessionId = signBlitzSessionId(userId);
   return { sessionId, items: deck, fromMistakeCount, fromTopUpCount: deck.length - fromMistakeCount };
 }
 
@@ -755,9 +898,10 @@ export async function submitMistakeReviewResult(
     throw new MistakeServiceError("Không tìm thấy mục lỗi sai trong sổ tay của bạn.", 404, "MISTAKE_NOT_FOUND");
   }
 
-  if (mistake.question.exam && !mistake.question.exam.isPublished) {
-    const blocked = await resolveBlockedUnpublishedExamIds(userId, [mistake.question.exam]);
-    if (blocked.has(mistake.question.exam.id)) {
+  const examId = mistake.question.exam?.id ?? mistake.examId;
+  if (examId) {
+    const blocked = await resolveBlockedAnswerExamIds(userId, [examId]);
+    if (blocked.has(examId)) {
       throw new MistakeServiceError("Bài kiểm tra này hiện đang ẩn đáp án nên không thể ôn lại lúc này.", 403, "MISTAKE_EXAM_HIDDEN");
     }
   }
@@ -827,21 +971,24 @@ function normalizeBlitzAnswerInputs(
   return deduped;
 }
 
-async function applyBlitzMistakeUpdate(params: {
-  userId: string;
-  question: { id: string; topicId: string | null; examId: string | null };
-  subKey: StatementSubKey;
-  answer: boolean;
-  isCorrect: boolean;
-  existingMistake: { id: string; consecutiveRight: number; status: string } | null;
-  now: Date;
-}): Promise<boolean> {
+async function applyBlitzMistakeUpdateInTx(
+  tx: Prisma.TransactionClient,
+  params: {
+    userId: string;
+    question: { id: string; topicId: string | null; examId: string | null };
+    subKey: StatementSubKey;
+    answer: boolean;
+    isCorrect: boolean;
+    existingMistake: { id: string; consecutiveRight: number; status: string } | null;
+    now: Date;
+  }
+): Promise<boolean> {
   const { userId, question, subKey, answer, isCorrect, existingMistake, now } = params;
   if (isCorrect) {
     if (!existingMistake) return false;
     const nextConsecutive = existingMistake.consecutiveRight + 1;
     const masteredNow = existingMistake.status !== "MASTERED" && nextConsecutive >= 2;
-    await prisma.studentMistake.update({
+    await tx.studentMistake.update({
       where: { id: existingMistake.id },
       data: {
         consecutiveRight: nextConsecutive,
@@ -853,7 +1000,7 @@ async function applyBlitzMistakeUpdate(params: {
     return masteredNow;
   }
 
-  await prisma.studentMistake.upsert({
+  await tx.studentMistake.upsert({
     where: { userId_questionId_subKey: { userId, questionId: question.id, subKey } },
     create: {
       userId,
@@ -885,108 +1032,175 @@ export async function completeMistakeBlitzSession(
   userId: string,
   input: CompleteBlitzInput
 ): Promise<CompleteBlitzResult> {
-  const cleanSessionId = (input.sessionId || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
-  if (!cleanSessionId) throw new MistakeServiceError("Thiếu mã phiên Blitz 60s hợp lệ.", 400, "INVALID_SESSION_ID");
-  if (!Array.isArray(input.results)) throw new MistakeServiceError("Danh sách kết quả Blitz không hợp lệ.", 400, "INVALID_RESULTS");
+  const cleanSessionId = (input.sessionId || "").trim().slice(0, 64);
+  if (!cleanSessionId) {
+    throw new MistakeServiceError("Thiếu mã phiên Blitz 60s hợp lệ.", 400, "INVALID_SESSION_ID");
+  }
+  if (!Array.isArray(input.results)) {
+    throw new MistakeServiceError("Danh sách kết quả Blitz không hợp lệ.", 400, "INVALID_RESULTS");
+  }
+
+  const now = input.now ?? new Date();
+  const verification = verifyBlitzSessionId(cleanSessionId, userId, now);
+  if (!verification.ok) {
+    throw new MistakeServiceError(verification.message, 400, verification.code);
+  }
 
   const dedupedInputs = normalizeBlitzAnswerInputs(input.results);
-  const now = input.now ?? new Date();
-  const dateKey = getVietnamDateKey(now);
-
-  if (dedupedInputs.length === 0) {
-    const xpRes = await awardStudentXp({
-      userId,
-      sourceType: "MISTAKE_BLITZ",
-      sourceKey: `blitz:${dateKey}:${cleanSessionId}`,
-      amount: 0,
-      metadata: { sessionId: cleanSessionId, totalVerified: 0, correctCount: 0, maxCombo: 0 },
-      now,
-    });
-    return {
-      sessionId: cleanSessionId, totalVerified: 0, correctCount: 0, maxCombo: 0, masteredCount: 0,
-      xpAwarded: xpRes.awarded, alreadyAwarded: xpRes.alreadyAwarded, cappedOut: xpRes.cappedOut, totalXp: xpRes.xp, itemResults: [],
-    };
+  if (dedupedInputs.length >= 3) {
+    const minElapsedMs = Math.min(2500, dedupedInputs.length * 350);
+    if (verification.elapsedMs < minElapsedMs) {
+      throw new MistakeServiceError(
+        "Tốc độ nộp bài Blitz 60s bất thường. Vui lòng hoàn thành tự nhiên.",
+        400,
+        "BLITZ_SUBMIT_TOO_FAST"
+      );
+    }
   }
+
+  const dateKey = getVietnamDateKey(now);
+  const sourceKey = `blitz:${dateKey}:${cleanSessionId}`;
 
   const questionIds = Array.from(new Set(dedupedInputs.map((i) => i.questionId)));
-  const [questions, existingMistakes] = await Promise.all([
-    prisma.question.findMany({
-      where: { id: { in: questionIds }, type: "TRUE_FALSE_GROUP" },
-      select: {
-        id: true, examId: true, topicId: true, type: true, statementsJson: true, explanation: true,
-        exam: { select: { id: true, isPublished: true } },
-      },
-    }),
-    prisma.studentMistake.findMany({
-      where: { userId, questionId: { in: questionIds } },
-      select: { id: true, questionId: true, subKey: true, consecutiveRight: true, status: true },
-    }),
-  ]);
+  const questions =
+    questionIds.length > 0
+      ? await prisma.question.findMany({
+          where: { id: { in: questionIds }, type: "TRUE_FALSE_GROUP" },
+          select: {
+            id: true, examId: true, topicId: true, type: true, statementsJson: true, explanation: true,
+            exam: { select: { id: true, isPublished: true } },
+          },
+        })
+      : [];
 
+  const candidateExamIds = questions
+    .map((q) => q.exam?.id ?? q.examId)
+    .filter((id): id is string => Boolean(id));
+  const blockedExamIds =
+    candidateExamIds.length > 0
+      ? await resolveBlockedAnswerExamIds(userId, candidateExamIds)
+      : new Set<string>();
   const questionMap = new Map(questions.map((q) => [q.id, q]));
-  const mistakeMap = new Map(existingMistakes.map((m) => [`${m.questionId}:${m.subKey.toLowerCase()}`, m]));
-  const blockedExamIds = await resolveBlockedUnpublishedExamIds(
-    userId,
-    questions.map((q) => q.exam).filter((e): e is NonNullable<typeof e> => Boolean(e))
-  );
 
-  let totalVerified = 0;
-  let correctCount = 0;
-  let currentCombo = 0;
-  let maxCombo = 0;
-  let masteredCount = 0;
-  const itemResults: CompleteBlitzResult["itemResults"] = [];
+  // P1-1: Gom kiểm tra idempotency + cập nhật StudentMistake + cộng XP vào 1 $transaction tuần tự (PM-011)
+  // có khóa pg_advisory_xact_lock để triệt tiêu hoàn toàn race double-submit tăng consecutiveRight 0 -> 2 MASTERED.
+  return prisma.$transaction(async (tx) => {
+    await acquireUserXpLock(tx, userId);
 
-  for (const item of dedupedInputs) {
-    const q = questionMap.get(item.questionId);
-    if (!q) continue;
-    const existingMistake = mistakeMap.get(`${item.questionId}:${item.subKey}`) ?? null;
-    const isAllowed =
-      q.exam?.isPublished === true ||
-      (Boolean(existingMistake) && (!q.exam || !blockedExamIds.has(q.exam.id)));
-    if (!isAllowed) continue;
+    const existingLedger = await tx.xpLedger.findUnique({
+      where: {
+        userId_sourceKey: {
+          userId,
+          sourceKey,
+        },
+      },
+      select: { id: true },
+    });
 
-    const stmt = parseStatementsSafe(q.statementsJson).find((s) => s.key.toLowerCase() === item.subKey);
-    if (!stmt) continue;
-
-    const correctValue = Boolean(stmt.isTrue);
-    const isCorrect = item.answer === correctValue;
-    totalVerified += 1;
-    if (isCorrect) {
-      correctCount += 1;
-      currentCombo += 1;
-      if (currentCombo > maxCombo) maxCombo = currentCombo;
-    } else {
-      currentCombo = 0;
+    if (existingLedger) {
+      const existingProfile = await tx.studentGamification.findUnique({
+        where: { userId },
+        select: { xp: true },
+      });
+      return {
+        sessionId: cleanSessionId,
+        totalVerified: 0,
+        correctCount: 0,
+        maxCombo: 0,
+        masteredCount: 0,
+        xpAwarded: 0,
+        alreadyAwarded: true,
+        cappedOut: false,
+        totalXp: existingProfile?.xp ?? DEFAULT_STARTING_XP,
+        itemResults: [],
+      };
     }
 
-    const masteredNow = await applyBlitzMistakeUpdate({
-      userId, question: q, subKey: item.subKey, answer: item.answer, isCorrect, existingMistake, now,
-    });
-    if (masteredNow) masteredCount += 1;
+    const existingMistakes =
+      questionIds.length > 0
+        ? await tx.studentMistake.findMany({
+            where: { userId, questionId: { in: questionIds } },
+            select: { id: true, questionId: true, subKey: true, consecutiveRight: true, status: true },
+          })
+        : [];
+    const mistakeMap = new Map(
+      existingMistakes.map((m) => [`${m.questionId}:${m.subKey.toLowerCase()}`, m])
+    );
 
-    itemResults.push({
-      questionId: q.id,
-      subKey: item.subKey,
-      isCorrect,
-      correctValue,
-      trapExplanation: stmt.trapExplanation?.trim() || q.explanation || "Ôn lại kiến thức trọng tâm của mệnh đề này.",
-      masteredNow,
-    });
-  }
+    let totalVerified = 0;
+    let correctCount = 0;
+    let currentCombo = 0;
+    let maxCombo = 0;
+    let masteredCount = 0;
+    const itemResults: CompleteBlitzResult["itemResults"] = [];
 
-  const serverXp = calculateMistakeBlitzXp(correctCount, maxCombo);
-  const xpRes = await awardStudentXp({
-    userId,
-    sourceType: "MISTAKE_BLITZ",
-    sourceKey: `blitz:${dateKey}:${cleanSessionId}`,
-    amount: serverXp,
-    metadata: { sessionId: cleanSessionId, totalVerified, correctCount, maxCombo, masteredCount },
-    now,
+    for (const item of dedupedInputs) {
+      const q = questionMap.get(item.questionId);
+      if (!q) continue;
+      const examId = q.exam?.id ?? q.examId;
+      if (examId && blockedExamIds.has(examId)) continue;
+
+      const existingMistake = mistakeMap.get(`${item.questionId}:${item.subKey}`) ?? null;
+      const isAllowed = q.exam?.isPublished === true || Boolean(existingMistake);
+      if (!isAllowed) continue;
+
+      const stmt = parseStatementsSafe(q.statementsJson).find((s) => s.key.toLowerCase() === item.subKey);
+      if (!stmt) continue;
+
+      const correctValue = Boolean(stmt.isTrue);
+      const isCorrect = item.answer === correctValue;
+      totalVerified += 1;
+      if (isCorrect) {
+        correctCount += 1;
+        currentCombo += 1;
+        if (currentCombo > maxCombo) maxCombo = currentCombo;
+      } else {
+        currentCombo = 0;
+      }
+
+      const masteredNow = await applyBlitzMistakeUpdateInTx(tx, {
+        userId,
+        question: q,
+        subKey: item.subKey,
+        answer: item.answer,
+        isCorrect,
+        existingMistake,
+        now,
+      });
+      if (masteredNow) masteredCount += 1;
+
+      itemResults.push({
+        questionId: q.id,
+        subKey: item.subKey,
+        isCorrect,
+        correctValue,
+        trapExplanation: stmt.trapExplanation?.trim() || q.explanation || "Ôn lại kiến thức trọng tâm của mệnh đề này.",
+        masteredNow,
+      });
+    }
+
+    const serverXp = calculateMistakeBlitzXp(correctCount, maxCombo);
+    const xpRes = await awardStudentXpInTx(tx, {
+      userId,
+      sourceType: "MISTAKE_BLITZ",
+      sourceKey,
+      amount: serverXp,
+      metadata: { sessionId: cleanSessionId, totalVerified, correctCount, maxCombo, masteredCount },
+      now,
+      recordZeroForIdempotency: true,
+    });
+
+    return {
+      sessionId: cleanSessionId,
+      totalVerified,
+      correctCount,
+      maxCombo,
+      masteredCount,
+      xpAwarded: xpRes.awarded,
+      alreadyAwarded: xpRes.alreadyAwarded,
+      cappedOut: xpRes.cappedOut,
+      totalXp: xpRes.xp,
+      itemResults,
+    };
   });
-
-  return {
-    sessionId: cleanSessionId, totalVerified, correctCount, maxCombo, masteredCount,
-    xpAwarded: xpRes.awarded, alreadyAwarded: xpRes.alreadyAwarded, cappedOut: xpRes.cappedOut, totalXp: xpRes.xp, itemResults,
-  };
 }
