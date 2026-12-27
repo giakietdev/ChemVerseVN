@@ -203,7 +203,10 @@ export default function ExamTakingPage() {
           examId={exam.id}
           examCode={exam.code}
           classroomId={session.activeClassroomId}
-          assignmentId={queryAssignmentId}
+          assignmentId={
+            (typeof exam.assignmentInfo?.id === "string" ? exam.assignmentInfo.id : null) ??
+            queryAssignmentId
+          }
           studentName={user?.fullName || "Học sinh"}
           studentEmail={user?.email || "student@gmail.com"}
           currentQuestionNumber={session.activeQuestionNumber}

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import type { FullGradingResult } from "./exam-grading";
 
 export interface ExamShuffleConfig {
   seed: string | null | undefined;
@@ -350,4 +351,179 @@ export function canonicalizeSubmittedAnswers<Q extends ShufflableQuestionBase>(
   }
 
   return canonical;
+}
+
+function invertOptionMap(
+  displayToCanonical: Record<string, string> | null
+): Record<string, string> | null {
+  if (!displayToCanonical) return null;
+  const inverse: Record<string, string> = {};
+  for (const [displayKey, canonicalKey] of Object.entries(displayToCanonical)) {
+    inverse[canonicalKey.trim().toUpperCase()] = displayKey;
+  }
+  return inverse;
+}
+
+function resolveCanonicalPlannedEntry<Q extends ShufflableQuestionBase>(
+  rawKey: string,
+  byCanonicalOrder: Map<number, PlannedQuestionEntry<Q>>,
+  byQuestionId: Map<string, PlannedQuestionEntry<Q>>,
+  partMatcher: (q: ShufflableQuestionBase) => boolean
+): PlannedQuestionEntry<Q> | undefined {
+  if (/^\d+$/.test(rawKey)) {
+    const byCanonical = byCanonicalOrder.get(Number(rawKey));
+    if (byCanonical && partMatcher(byCanonical.question)) {
+      return byCanonical;
+    }
+  }
+  const byId = byQuestionId.get(rawKey);
+  if (byId && partMatcher(byId.question)) {
+    return byId;
+  }
+  return undefined;
+}
+
+/**
+ * Nghịch đảo của `canonicalizeSubmittedAnswers`:
+ * Quy chiếu đáp án đã lưu theo thứ tự gốc (canonical) ngược về thứ tự câu hỏi và chữ cái
+ * phương án A/B/C/D hiển thị của lượt trộn đề, giúp học sinh xem lại bài làm sau nộp
+ * khi `showAnswerAfterSubmit = false` mà không làm lộ thứ tự đề gốc.
+ */
+export function mapCanonicalAnswersToShuffledView<Q extends ShufflableQuestionBase>(
+  questions: readonly Q[],
+  canonicalAnswers: ExamAnswersPayload | null | undefined,
+  config: ExamShuffleConfig
+): ExamAnswersPayload {
+  if (!canonicalAnswers || typeof canonicalAnswers !== "object") {
+    return {};
+  }
+  if (!isShuffleActive(config) || questions.length === 0) {
+    return canonicalAnswers;
+  }
+
+  const plan = computeShufflePlan(questions, config);
+  const byCanonicalOrder = new Map<number, PlannedQuestionEntry<Q>>();
+  const byQuestionId = new Map<string, PlannedQuestionEntry<Q>>();
+
+  for (const entry of plan) {
+    byCanonicalOrder.set(entry.canonicalOrderIndex, entry);
+    byQuestionId.set(entry.question.id, entry);
+  }
+
+  const mapped: ExamAnswersPayload = {};
+
+  if (isPlainRecord(canonicalAnswers.part1)) {
+    const mappedPart1: Record<string, string> = {};
+    for (const [rawKey, rawChoice] of Object.entries(canonicalAnswers.part1)) {
+      if (typeof rawChoice !== "string") continue;
+      const entry = resolveCanonicalPlannedEntry(
+        rawKey,
+        byCanonicalOrder,
+        byQuestionId,
+        isPart1MultipleChoice
+      );
+      if (entry) {
+        const canonicalToDisplay = invertOptionMap(entry.displayToCanonicalOption);
+        const normalizedCanonicalKey = rawChoice.trim().toUpperCase();
+        mappedPart1[String(entry.displayOrderIndex)] =
+          canonicalToDisplay?.[normalizedCanonicalKey] ?? rawChoice;
+      } else {
+        mappedPart1[rawKey] = rawChoice;
+      }
+    }
+    mapped.part1 = mappedPart1;
+  }
+
+  if (isPlainRecord(canonicalAnswers.part2)) {
+    const mappedPart2: Record<string, Record<string, boolean | null | undefined>> = {};
+    for (const [rawKey, subMap] of Object.entries(canonicalAnswers.part2)) {
+      if (!isPlainRecord(subMap)) continue;
+      const entry = resolveCanonicalPlannedEntry(
+        rawKey,
+        byCanonicalOrder,
+        byQuestionId,
+        isPart2TrueFalse
+      );
+      const targetKey = entry ? String(entry.displayOrderIndex) : rawKey;
+      mappedPart2[targetKey] = {
+        ...(subMap as Record<string, boolean | null | undefined>),
+      };
+    }
+    mapped.part2 = mappedPart2;
+  }
+
+  if (isPlainRecord(canonicalAnswers.part3)) {
+    const mappedPart3: Record<string, string | number> = {};
+    for (const [rawKey, rawVal] of Object.entries(canonicalAnswers.part3)) {
+      if (typeof rawVal !== "string" && typeof rawVal !== "number") continue;
+      const entry = resolveCanonicalPlannedEntry(
+        rawKey,
+        byCanonicalOrder,
+        byQuestionId,
+        isPart3ShortAnswer
+      );
+      const targetKey = entry ? String(entry.displayOrderIndex) : rawKey;
+      mappedPart3[targetKey] = rawVal;
+    }
+    mapped.part3 = mappedPart3;
+  }
+
+  return mapped;
+}
+
+/**
+ * Đánh khóa lại `sanitizedResult.questionResults` theo `displayOrderIndex` (và quy chiếu
+ * lại chữ cái `userAnswer` Phần I sang chữ cái hiển thị) để khớp 100% giao diện trộn đề
+ * sau khi nộp bài trong chế độ ẩn đáp án (`answersHidden === true`).
+ */
+export function remapSanitizedGradingToShuffledView<Q extends ShufflableQuestionBase>(
+  questions: readonly Q[],
+  sanitizedResult: FullGradingResult,
+  config: ExamShuffleConfig
+): FullGradingResult {
+  if (!isShuffleActive(config) || questions.length === 0) {
+    return sanitizedResult;
+  }
+
+  const plan = computeShufflePlan(questions, config);
+  const byPartAndCanonical = new Map<string, PlannedQuestionEntry<Q>>();
+  const byCanonicalOrder = new Map<number, PlannedQuestionEntry<Q>>();
+
+  for (const entry of plan) {
+    byPartAndCanonical.set(`${entry.question.partNumber}:${entry.canonicalOrderIndex}`, entry);
+    byCanonicalOrder.set(entry.canonicalOrderIndex, entry);
+  }
+
+  const remappedResults: FullGradingResult["questionResults"] = {};
+
+  for (const [rawKey, qRes] of Object.entries(sanitizedResult.questionResults)) {
+    const canonicalNum = Number(rawKey);
+    const entry =
+      byPartAndCanonical.get(`${qRes.partNumber}:${canonicalNum}`) ??
+      byCanonicalOrder.get(canonicalNum);
+
+    const targetNum = entry ? entry.displayOrderIndex : canonicalNum;
+    let remappedUserAnswer = qRes.userAnswer;
+
+    if (
+      entry &&
+      isPart1MultipleChoice(entry.question) &&
+      typeof qRes.userAnswer === "string" &&
+      entry.displayToCanonicalOption
+    ) {
+      const canonicalToDisplay = invertOptionMap(entry.displayToCanonicalOption);
+      const normalizedCanonicalKey = qRes.userAnswer.trim().toUpperCase();
+      remappedUserAnswer = canonicalToDisplay?.[normalizedCanonicalKey] ?? qRes.userAnswer;
+    }
+
+    remappedResults[targetNum] = {
+      ...qRes,
+      userAnswer: remappedUserAnswer,
+    };
+  }
+
+  return {
+    ...sanitizedResult,
+    questionResults: remappedResults,
+  };
 }

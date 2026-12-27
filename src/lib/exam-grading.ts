@@ -44,6 +44,55 @@ export function normalizeIntegrityScore(raw: unknown): number {
   return Math.max(0, Math.min(100, Math.round(parsed)));
 }
 
+const SHORT_ANSWER_NUMERIC_REGEX = /^-?\d+(?:[.,]\d+)?$/;
+const MAX_SHORT_ANSWER_LENGTH = 12;
+
+/**
+ * Lọc đầu vào Phần III (trả lời ngắn điền số):
+ * Chỉ chấp nhận chuỗi số hợp lệ (tối đa 12 ký tự, hỗ trợ dấu âm và dấu "." hoặc ",").
+ * Mọi văn bản bất hợp lệ hoặc chứa ký tự lạ đều trả về chuỗi rỗng "".
+ */
+export function sanitizeShortAnswerInput(raw: unknown): string {
+  if (raw === undefined || raw === null) {
+    return "";
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return "";
+    const text = String(raw);
+    return text.length <= MAX_SHORT_ANSWER_LENGTH && SHORT_ANSWER_NUMERIC_REGEX.test(text)
+      ? text
+      : "";
+  }
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_SHORT_ANSWER_LENGTH ||
+    !SHORT_ANSWER_NUMERIC_REGEX.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
+}
+
+export function sanitizeCanonicalShortAnswers(
+  part3: Record<string, string | number> | null | undefined
+): Record<string, string> {
+  if (!part3 || typeof part3 !== "object" || Array.isArray(part3)) {
+    return {};
+  }
+  const sanitized: Record<string, string> = {};
+  for (const [key, rawValue] of Object.entries(part3)) {
+    const cleanVal = sanitizeShortAnswerInput(rawValue);
+    if (cleanVal !== "") {
+      sanitized[key] = cleanVal;
+    }
+  }
+  return sanitized;
+}
+
 /**
  * Chuẩn hóa câu trả lời ngắn của học sinh:
  * Chấp nhận cả dấu phẩy thập phân kiểu Việt Nam ("12,5") và dấu chấm ("12.5"),
@@ -552,7 +601,7 @@ export function sanitizeGradingResultForHiddenAnswers(
     sanitizedQuestions[qNum] = {
       partNumber: qRes.partNumber,
       isCorrect: false,
-      score: qRes.score,
+      score: 0,
       maxScore: qRes.maxScore,
       userAnswer: qRes.userAnswer,
       correctAnswer: null,
@@ -567,5 +616,16 @@ export function sanitizeGradingResultForHiddenAnswers(
     answersHidden: true,
     questionResults: sanitizedQuestions,
     trapsDetected: [],
+    radarScores: {
+      iupacTheory: 0,
+      conservationCalc: 0,
+      labPractical: 0,
+      trueFalseHandling: 0,
+    },
+    socraticAdvice: {
+      strengths: [],
+      weaknesses: [],
+      actionItems: [],
+    },
   };
 }

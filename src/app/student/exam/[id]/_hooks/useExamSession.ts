@@ -89,6 +89,9 @@ export function useExamSession({
   const [activeAttemptId, setActiveAttemptId] = useState<string | null>(null);
 
   const [exam, setExam] = useState<ExamData | null>(null);
+  const resolvedAssignmentId =
+    (typeof exam?.assignmentInfo?.id === "string" ? exam.assignmentInfo.id : null) ??
+    effectiveAssignmentId;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -125,7 +128,7 @@ export function useExamSession({
   } = useExamDraftStorage({
     examId,
     userId: user?.id ?? null,
-    assignmentId: effectiveAssignmentId,
+    assignmentId: resolvedAssignmentId,
     attemptId: exam?.attempt?.id ?? activeAttemptId,
     exam,
     loading,
@@ -237,7 +240,10 @@ export function useExamSession({
 
       const loadedExam = res.data.exam;
       const effectiveMode = overrideMode !== undefined ? overrideMode : modeParam;
-      if (effectiveMode === "retake" && loadedExam.canRetake === false) {
+      if (
+        (effectiveMode === "retake" && loadedExam.canRetake === false) ||
+        (!loadedExam.latestSubmission && !loadedExam.attempt && loadedExam.canRetake === false)
+      ) {
         setError(getRetakeDeniedMessage(loadedExam));
         setExam(loadedExam);
         setTimerRunning(false);
@@ -270,7 +276,7 @@ export function useExamSession({
     integrityScore,
     violationsCount,
     activeClassroomId,
-    assignmentId: effectiveAssignmentId,
+    assignmentId: resolvedAssignmentId,
     attemptId: activeAttemptId,
     gradingResult,
   });
@@ -285,7 +291,7 @@ export function useExamSession({
     integrityScore,
     violationsCount,
     activeClassroomId,
-    assignmentId: effectiveAssignmentId,
+    assignmentId: resolvedAssignmentId,
     attemptId: activeAttemptId,
     gradingResult,
   };
@@ -354,14 +360,14 @@ export function useExamSession({
           setGradingResult(json.gradingResult);
           setTimerRunning(false);
           clearDraft();
-          if (json.wasShuffled && json.canonicalAnswers) {
+          if (json.canViewAnswers === true && json.wasShuffled && json.canonicalAnswers) {
             const normalized = normalizeAnswerPayload(json.canonicalAnswers);
             setPart1Answers(normalized.part1);
             setPart2Answers(normalized.part2);
             setPart3Answers(normalized.part3);
           }
           setExam((prev) => mergeSubmittedExamMeta(prev, json));
-          if (json.canViewAnswers || json.wasShuffled) {
+          if (json.canViewAnswers === true) {
             refreshExamAfterSubmit();
           }
           clearRetakeQueryParam();
