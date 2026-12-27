@@ -97,6 +97,7 @@ model User {
   gamification           StudentGamification?
   dailyQuestCompletions  DailyQuestCompletion[]
   xpLedgerEntries        XpLedger[]
+  studentMistakes        StudentMistake[]
   repliedInquiries       ContactInquiry[]        @relation("AdminRepliedInquiries")
 
   @@index([role, grade])
@@ -165,8 +166,9 @@ model Topic {
   orderIndex     Int            @default(1)
   createdAt      DateTime       @default(now())
 
-  lessons   Lesson[]
-  questions Question[]
+  lessons         Lesson[]
+  questions       Question[]
+  studentMistakes StudentMistake[]
 
   @@index([grade, textbookSeries])
 }
@@ -204,10 +206,11 @@ model Exam {
   textbookSeries  TextbookSeries @default(KNTT)
   durationMinutes Int            @default(50) // Chuẩn 50 phút thi Tốt nghiệp THPT môn Hóa
   totalScore      Float          @default(10.0)
-  isPublished     Boolean        @default(true)
-  isAiGenerated   Boolean        @default(false)
-  createdById     String?
-  createdAt       DateTime       @default(now())
+  isPublished        Boolean        @default(true)
+  isDepartmentShared Boolean        @default(false)
+  isAiGenerated      Boolean        @default(false)
+  createdById        String?
+  createdAt          DateTime       @default(now())
 
   createdBy            User?                 @relation("TeacherCreatedExams", fields: [createdById], references: [id], onDelete: SetNull)
   questions            Question[]
@@ -216,6 +219,7 @@ model Exam {
   classroomAssignments ClassroomAssignment[]
 
   @@index([grade, isPublished])
+  @@index([isDepartmentShared, grade])
   @@index([createdById])
 }
 
@@ -248,8 +252,9 @@ model Question {
   commonMisconception String?      // Phân tích lỗi sai phổ biến học sinh hay mắc phải
   createdAt           DateTime     @default(now())
 
-  exam  Exam?  @relation(fields: [examId], references: [id], onDelete: Cascade)
-  topic Topic? @relation(fields: [topicId], references: [id], onDelete: SetNull)
+  exam            Exam?            @relation(fields: [examId], references: [id], onDelete: Cascade)
+  topic           Topic?           @relation(fields: [topicId], references: [id], onDelete: SetNull)
+  studentMistakes StudentMistake[]
 
   @@index([examId, partNumber, orderIndex])
   @@index([type, cognitiveLevel])
@@ -294,16 +299,19 @@ model ExamSubmission {
 }
 
 model ExamAttempt {
-  id           String    @id @default(cuid())
-  examId       String
-  userId       String
-  classroomId  String?
-  assignmentId String?
-  status       String    @default("IN_PROGRESS") // "IN_PROGRESS" | "SUBMITTED" | "EXPIRED" | "DISQUALIFIED"
-  startedAt    DateTime  @default(now())
-  expiresAt    DateTime
-  submittedAt  DateTime?
-  submissionId String?   @unique
+  id               String    @id @default(cuid())
+  examId           String
+  userId           String
+  classroomId      String?
+  assignmentId     String?
+  status           String    @default("IN_PROGRESS") // "IN_PROGRESS" | "SUBMITTED" | "EXPIRED" | "DISQUALIFIED"
+  shuffleSeed      String?
+  shuffleQuestions Boolean   @default(false)
+  shuffleOptions   Boolean   @default(false)
+  startedAt        DateTime  @default(now())
+  expiresAt        DateTime
+  submittedAt      DateTime?
+  submissionId     String?   @unique
 
   exam       Exam                 @relation(fields: [examId], references: [id], onDelete: Cascade)
   user       User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -352,6 +360,7 @@ model Classroom {
   description    String         @default("")
   teacherId      String         // Liên kết với User role TEACHER
   isActive       Boolean        @default(true)
+  isJoinLocked   Boolean        @default(false)
   createdAt      DateTime       @default(now())
 
   teacher       User                    @relation("TeacherClassrooms", fields: [teacherId], references: [id], onDelete: Cascade)
@@ -388,6 +397,8 @@ model ClassroomAssignment {
   dueDate               DateTime // Hạn nộp bài
   allowLateSubmission   Boolean  @default(true)
   showAnswerAfterSubmit Boolean  @default(true)
+  shuffleQuestions      Boolean  @default(true)
+  shuffleOptions        Boolean  @default(true)
   maxAttempts           Int      @default(1) // Số lần làm bài tối đa: 1 = 1 lần duy nhất, 2, 3, 0 = không giới hạn
   gradingMethod         String   @default("HIGHEST") // "HIGHEST" (lấy điểm cao nhất) | "LATEST" (lấy điểm lần cuối)
   createdAt             DateTime @default(now())
@@ -536,8 +547,8 @@ model DailyQuestCompletion {
 model XpLedger {
   id           String   @id @default(cuid())
   userId       String
-  sourceType   String   // "LESSON_COMPLETE" | "EXAM_SUBMIT" | "DAILY_QUEST" | "CHEMBATTLE"
-  sourceKey    String   // Khóa idempotency: "lesson:<id>", "exam:<submissionId>", "quest:<date>:<id>", "battle:<date>:<matchId>"
+  sourceType   String   // "LESSON_COMPLETE" | "EXAM_SUBMIT" | "DAILY_QUEST" | "CHEMBATTLE" | "MISTAKE_BLITZ"
+  sourceKey    String   // Khóa idempotency: "lesson:<id>", "exam:<submissionId>", "quest:<date>:<id>", "battle:<date>:<matchId>", "blitz:<date>:<sessionId>"
   dateKey      String   // "YYYY-MM-DD" (Asia/Ho_Chi_Minh) phục vụ kiểm tra trần ngày
   amount       Int
   metadataJson String?
@@ -548,6 +559,33 @@ model XpLedger {
   @@unique([userId, sourceKey])
   @@index([userId, dateKey, sourceType])
   @@index([userId, createdAt])
+}
+
+model StudentMistake {
+  id               String    @id @default(cuid())
+  userId           String
+  questionId       String
+  subKey           String    @default("") // "" cho Phần I/III; "a"|"b"|"c"|"d" cho Phần II
+  topicId          String?
+  examId           String?
+  wrongCount       Int       @default(1)
+  consecutiveRight Int       @default(0)
+  status           String    @default("ACTIVE") // "ACTIVE" | "MASTERED"
+  lastWrongAnswer  String?
+  lastWrongAt      DateTime  @default(now())
+  lastReviewedAt   DateTime?
+  masteredAt       DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  question Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  topic    Topic?   @relation(fields: [topicId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, questionId, subKey])
+  @@index([userId, status, topicId])
+  @@index([userId, status, lastWrongAt])
+  @@index([questionId])
 }
 
 // ----------------------------------------------------------------------------
