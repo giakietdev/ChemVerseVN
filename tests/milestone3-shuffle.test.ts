@@ -770,3 +770,201 @@ test("M3-1 — GET + POST /submit route round-trip: F5 invariance, canonical DB 
   );
   assert.equal(reviewJson.exam.latestSubmission.gradingResult.totalScore, 10);
 });
+
+test("M3-1 — Privileged viewer (exam-owner TEACHER) gets unshuffled attempt & exact canonical submit", async (t) => {
+  const teacherOwner: MockUserRecord = {
+    id: "teacher-owner-1",
+    email: "teacher.owner@gmail.com",
+    fullName: "Thay Hoa",
+    role: "TEACHER",
+    grade: 12,
+    textbookSeries: "KNTT",
+    isEmailVerified: true,
+    isLocked: false,
+    activeSessionId: "sess-teacher-1",
+    activeDeviceFingerprint: null,
+  };
+
+  const questions = buildFullThpt2025ExamQuestions();
+  const mockExam = {
+    id: "exam-shuffle-1",
+    code: "THPT2025-SHUF-01",
+    title: "Đề kiểm tra giáo viên tạo",
+    description: "Mô tả",
+    grade: 12,
+    textbookSeries: "KNTT",
+    durationMinutes: 50,
+    totalScore: 10.0,
+    isPublished: true,
+    isDepartmentShared: false,
+    isAiGenerated: false,
+    createdById: teacherOwner.id,
+    createdAt: new Date("2026-12-01T00:00:00.000Z"),
+    questions,
+  };
+
+  const assignmentRecord = {
+    id: "asg-shuf-owner",
+    classroomId: "cls-owner-1",
+    examId: "exam-shuffle-1",
+    maxAttempts: 1,
+    gradingMethod: "HIGHEST",
+    startTime: new Date("2026-01-01T00:00:00.000Z"),
+    dueDate: new Date("2027-01-01T00:00:00.000Z"),
+    allowLateSubmission: true,
+    showAnswerAfterSubmit: true,
+    shuffleQuestions: true,
+    shuffleOptions: true,
+    title: "Bài giao có bật trộn đề",
+  };
+
+  const attempts: Array<{
+    id: string;
+    examId: string;
+    userId: string;
+    classroomId: string | null;
+    assignmentId: string | null;
+    status: string;
+    shuffleSeed: string | null;
+    shuffleQuestions: boolean;
+    shuffleOptions: boolean;
+    startedAt: Date;
+    expiresAt: Date;
+    submittedAt: Date | null;
+    submissionId: string | null;
+  }> = [];
+
+  const examAttemptDelegate = {
+    findFirst: async (args: { where: { id?: string; status?: string } }) =>
+      attempts.find((a) => {
+        if (args.where.id && a.id !== args.where.id) return false;
+        if (args.where.status && a.status !== args.where.status) return false;
+        return true;
+      }) ?? null,
+    create: async (args: {
+      data: Omit<(typeof attempts)[number], "id" | "submittedAt" | "submissionId">;
+    }) => {
+      const row = {
+        id: `att-owner-${attempts.length + 1}`,
+        ...args.data,
+        submittedAt: null,
+        submissionId: null,
+      };
+      attempts.push(row);
+      return row;
+    },
+    update: async (args: { where: { id: string }; data: Partial<(typeof attempts)[number]> }) => {
+      const found = attempts.find((a) => a.id === args.where.id);
+      if (found) Object.assign(found, args.data);
+      return found ?? null;
+    },
+    updateMany: async () => ({ count: 0 }),
+  };
+
+  const examSubmissionDelegate = {
+    count: async () => 0,
+    findFirst: async () => null,
+    create: async (args: { data: Record<string, unknown> }) => ({
+      id: "sub-owner-1",
+      ...args.data,
+      submittedAt: new Date(),
+    }),
+  };
+
+  const txStub = {
+    $executeRaw: async () => 1,
+    examAttempt: examAttemptDelegate,
+    examSubmission: examSubmissionDelegate,
+    xpLedger: {
+      findUnique: async () => null,
+      aggregate: async () => ({ _sum: { amount: 0 } }),
+      create: async (args: { data: Record<string, unknown> }) => ({ id: "xp-o1", ...args.data }),
+    },
+    studentGamification: {
+      findUnique: async () => null,
+      upsert: async (args: { create: Record<string, unknown> }) => args.create,
+    },
+  };
+
+  const restore = patchPrisma({
+    user: { findUnique: async () => teacherOwner },
+    exam: { findFirst: async () => mockExam },
+    classroom: { findFirst: async () => ({ id: "cls-owner-1", teacherId: teacherOwner.id }) },
+    classroomAssignment: {
+      findFirst: async () => assignmentRecord,
+      findMany: async () => [assignmentRecord],
+    },
+    examAttempt: examAttemptDelegate,
+    examSubmission: examSubmissionDelegate,
+    liveProctorSession: {
+      findMany: async () => [],
+      updateMany: async () => ({ count: 0 }),
+    },
+    xpLedger: txStub.xpLedger,
+    studentGamification: txStub.studentGamification,
+    $transaction: async (cb: (tx: unknown) => Promise<unknown>) => cb(txStub),
+  });
+  t.after(restore);
+
+  const getRes = await getStudentExam(
+    await buildAuthedRequest(
+      "http://localhost/api/student/exams/exam-shuffle-1?classroomId=cls-owner-1&assignmentId=asg-shuf-owner",
+      teacherOwner
+    ),
+    { params: Promise.resolve({ id: "exam-shuffle-1" }) }
+  );
+  assert.equal(getRes.status, 200);
+  const getJson = await getRes.json();
+
+  // Attempt must NOT persist shuffleSeed or shuffle flags when viewer has canViewAnswers === true
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].shuffleSeed, null);
+  assert.equal(attempts[0].shuffleQuestions, false);
+  assert.equal(attempts[0].shuffleOptions, false);
+  assert.equal(getJson.exam.attempt.shuffleQuestions, false);
+  assert.equal(getJson.exam.attempt.shuffleOptions, false);
+  assert.deepEqual(
+    (getJson.exam.questions as SampleQuestion[]).map((q) => q.id),
+    questions.map((q) => q.id)
+  );
+
+  // Submitting canonical answers must NOT be scrambled and must score 10.00 with wasShuffled: false
+  const canonicalPerfect: {
+    part1: Record<string, string>;
+    part2: Record<string, Record<string, boolean>>;
+    part3: Record<string, string>;
+  } = { part1: {}, part2: {}, part3: {} };
+  for (const q of questions) {
+    if (q.partNumber === 1) {
+      canonicalPerfect.part1[String(q.orderIndex)] = q.correctOption!;
+    } else if (q.partNumber === 2) {
+      canonicalPerfect.part2[String(q.orderIndex)] = Object.fromEntries(
+        q.statements!.map((s) => [s.key, Boolean(s.isTrue)])
+      );
+    } else if (q.partNumber === 3) {
+      canonicalPerfect.part3[String(q.orderIndex)] = String(q.shortAnswerValue);
+    }
+  }
+
+  const submitRes = await submitStudentExam(
+    await buildAuthedRequest(
+      "http://localhost/api/student/exams/exam-shuffle-1/submit",
+      teacherOwner,
+      {
+        method: "POST",
+        body: {
+          answers: canonicalPerfect,
+          classroomId: "cls-owner-1",
+          assignmentId: "asg-shuf-owner",
+          attemptId: attempts[0].id,
+        },
+      }
+    ),
+    { params: Promise.resolve({ id: "exam-shuffle-1" }) }
+  );
+  assert.equal(submitRes.status, 200);
+  const submitJson = await submitRes.json();
+  assert.equal(submitJson.ok, true);
+  assert.equal(submitJson.wasShuffled, false);
+  assert.equal(submitJson.gradingResult.totalScore, 10);
+});

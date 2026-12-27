@@ -248,19 +248,6 @@ export async function GET(
       ((!latestSubmissionRaw && (maxAttempts === 0 || attemptsCount < maxAttempts)) ||
         (isRetakeMode && canRetake));
 
-    const attempt = isTakingExam
-      ? await getOrCreateExamAttempt({
-          examId: exam.id,
-          userId: auth.user.id,
-          classroomId: assignedClassroomId,
-          assignmentId: scopedAssignmentId,
-          durationMinutes: exam.durationMinutes,
-          shuffleQuestions: assignmentInfo?.shuffleQuestions ?? false,
-          shuffleOptions: assignmentInfo?.shuffleOptions ?? false,
-          now,
-        })
-      : null;
-
     const canViewAnswers = computeCanViewExamAnswers({
       role: auth.user.role,
       userId: auth.user.id,
@@ -269,6 +256,19 @@ export async function GET(
       hasSubmitted: attemptsCount > 0,
       showAnswerAfterSubmit,
     });
+
+    const attempt = isTakingExam
+      ? await getOrCreateExamAttempt({
+          examId: exam.id,
+          userId: auth.user.id,
+          classroomId: assignedClassroomId,
+          assignmentId: scopedAssignmentId,
+          durationMinutes: exam.durationMinutes,
+          shuffleQuestions: !canViewAnswers && Boolean(assignmentInfo?.shuffleQuestions),
+          shuffleOptions: !canViewAnswers && Boolean(assignmentInfo?.shuffleOptions),
+          now,
+        })
+      : null;
 
     const formattedQuestions = formatExamQuestionsForViewer(exam.questions, canViewAnswers);
     const shouldApplyShuffle = Boolean(
@@ -297,8 +297,8 @@ export async function GET(
           expiresAt: attempt.expiresAt,
           remainingSeconds: attempt.remainingSeconds,
           serverNow: attempt.serverNow,
-          shuffleQuestions: attempt.shuffleQuestions,
-          shuffleOptions: attempt.shuffleOptions,
+          shuffleQuestions: shouldApplyShuffle && attempt.shuffleQuestions,
+          shuffleOptions: shouldApplyShuffle && attempt.shuffleOptions,
         }
       : null;
 
