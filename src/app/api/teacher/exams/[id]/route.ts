@@ -19,6 +19,30 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function hasActiveExamAttempts(examId: string): Promise<boolean> {
+  const active = await prisma.examAttempt.findFirst({
+    where: {
+      examId,
+      status: "IN_PROGRESS",
+      expiresAt: { gt: new Date() },
+    },
+    select: { id: true },
+  });
+  return Boolean(active);
+}
+
+function buildActiveAttemptsConflictResponse(): NextResponse {
+  return NextResponse.json(
+    {
+      ok: false,
+      code: "EXAM_HAS_ACTIVE_ATTEMPTS",
+      error:
+        "Đang có học sinh làm đề thi này. Vui lòng chờ hết giờ trước khi sửa hoặc xóa câu hỏi để không làm lệch mã đề trộn.",
+    },
+    { status: 409 }
+  );
+}
+
 /**
  * GET /api/teacher/exams/[id]
  * Lấy chi tiết đề thi và toàn bộ câu hỏi cho chủ sở hữu, ADMIN hoặc giáo viên xem đề nội bộ Tổ Hóa / công khai
@@ -99,11 +123,17 @@ export async function PATCH(
 
     // 1. Xóa câu hỏi thông qua PATCH action
     if (body.action === "DELETE_QUESTION" && body.questionId) {
+      if (await hasActiveExamAttempts(exam.id)) {
+        return buildActiveAttemptsConflictResponse();
+      }
       return deleteExamQuestion(exam, String(body.questionId));
     }
 
     // 2. Cập nhật câu hỏi cụ thể
     if (body.questionId || body.action === "UPDATE_QUESTION") {
+      if (await hasActiveExamAttempts(exam.id)) {
+        return buildActiveAttemptsConflictResponse();
+      }
       const questionId = String(body.questionId || "");
       if (!questionId) {
         return NextResponse.json(
@@ -206,6 +236,10 @@ export async function POST(
 
     const body = (await req.json()) as Record<string, unknown>;
 
+    if (await hasActiveExamAttempts(exam.id)) {
+      return buildActiveAttemptsConflictResponse();
+    }
+
     if (body.action === "DELETE_QUESTION" && body.questionId) {
       return deleteExamQuestion(exam, String(body.questionId));
     }
@@ -283,6 +317,10 @@ export async function DELETE(
         { ok: false, error: "Thiếu mã câu hỏi (questionId) cần xóa." },
         { status: 400 }
       );
+    }
+
+    if (await hasActiveExamAttempts(exam.id)) {
+      return buildActiveAttemptsConflictResponse();
     }
 
     return deleteExamQuestion(exam, String(questionId));

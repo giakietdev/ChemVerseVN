@@ -8,6 +8,7 @@ import {
   computeClassroomGradebookAndRankings,
   resolveClassroomByIdOrCode,
 } from "@/lib/classroom-helpers";
+import { cloneExamInTx } from "@/lib/exam-clone";
 
 export const dynamic = "force-dynamic";
 
@@ -359,32 +360,92 @@ export async function POST(
       );
     }
 
+    if (exam._count.questions === 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "EMPTY_EXAM_FORBIDDEN",
+          error:
+            "Đề kiểm tra chưa có câu hỏi nào. Vui lòng thêm ít nhất 1 câu hỏi trước khi giao cho lớp.",
+        },
+        { status: 400 }
+      );
+    }
+
     const parsedInput = parseAssignmentCreateInput(body, exam.title);
     if (!parsedInput.ok) {
       return NextResponse.json({ ok: false, error: parsedInput.error }, { status: 400 });
     }
 
-    const assignment = await prisma.classroomAssignment.create({
-      data: {
-        classroomId: classroom.id,
-        examId: exam.id,
-        ...parsedInput.data,
-      },
-      include: {
-        exam: {
-          select: {
-            id: true,
-            code: true,
-            title: true,
-            durationMinutes: true,
-            totalScore: true,
+    // Q2-A (P1-2): Khi GV giao đề thuộc sở hữu GV khác (VD: đề Tổ Hóa DEPARTMENT),
+    // tự động nhân bản ngầm thành snapshot riêng tư để cô lập 100% khỏi thao tác sửa/xóa đề gốc.
+    // Đề hệ thống seeded (createdById === null) giữ nguyên gán trực tiếp.
+    const shouldAutoClone =
+      exam.createdById !== null && exam.createdById !== auth.user.id;
+    let clonedFromExamId: string | null = null;
+
+    const assignment = shouldAutoClone
+      ? await (async () => {
+          const sourceQuestions = await prisma.question.findMany({
+            where: { examId: exam.id },
+            orderBy: [{ partNumber: "asc" }, { orderIndex: "asc" }],
+          });
+          const year = new Date().getFullYear();
+          clonedFromExamId = exam.id;
+
+          return prisma.$transaction(async (tx) => {
+            const snapshot = await cloneExamInTx(
+              tx,
+              { ...exam, questions: sourceQuestions },
+              {
+                ownerId: auth.user.id,
+                title: exam.title,
+                codePrefix: `SNAP-${year}`,
+              }
+            );
+
+            return tx.classroomAssignment.create({
+              data: {
+                classroomId: classroom.id,
+                examId: snapshot.id,
+                ...parsedInput.data,
+              },
+              include: {
+                exam: {
+                  select: {
+                    id: true,
+                    code: true,
+                    title: true,
+                    durationMinutes: true,
+                    totalScore: true,
+                  },
+                },
+              },
+            });
+          });
+        })()
+      : await prisma.classroomAssignment.create({
+          data: {
+            classroomId: classroom.id,
+            examId: exam.id,
+            ...parsedInput.data,
           },
-        },
-      },
-    });
+          include: {
+            exam: {
+              select: {
+                id: true,
+                code: true,
+                title: true,
+                durationMinutes: true,
+                totalScore: true,
+              },
+            },
+          },
+        });
 
     return NextResponse.json({
       ok: true,
+      ...(clonedFromExamId ? { clonedFromExamId } : {}),
       assignment: {
         id: assignment.id,
         classroomId: assignment.classroomId,
