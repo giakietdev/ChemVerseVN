@@ -2,7 +2,8 @@
 
 import React, { Suspense } from "react";
 import Link from "next/link";
-import { ArrowLeft, BookOpen, Plus, RefreshCw } from "lucide-react";
+import { ArrowLeft, BookOpen, CopyPlus, Plus, RefreshCw } from "lucide-react";
+import { ChemFormula } from "@/components/chem/ChemFormula";
 import { ExamMetadataSection } from "./_components/ExamMetadataSection";
 import { QuestionListPanel } from "./_components/QuestionListPanel";
 import { QuestionEditorForm } from "./_components/QuestionEditorForm";
@@ -57,8 +58,11 @@ function TeacherQuestionsEditorContent() {
         metaDuration={editor.metaDuration}
         onMetaDurationChange={editor.setMetaDuration}
         savingMeta={editor.savingMeta}
+        savingVisibility={editor.savingVisibility}
+        cloningExam={editor.cloningExam}
         onSaveExamMeta={editor.handleSaveExamMeta}
-        onTogglePublish={editor.handleTogglePublish}
+        onChangeVisibility={editor.handleChangeVisibility}
+        onCloneExam={editor.handleCloneExam}
       />
 
       {editor.loadingExam ? (
@@ -68,12 +72,90 @@ function TeacherQuestionsEditorContent() {
         </div>
       ) : !editor.exam ? (
         <div className="surface-card p-12 text-center space-y-4 text-sm text-ink-secondary">
-          <p>Chưa chọn đề thi hoặc đề thi không thuộc quyền quản lý của bạn.</p>
+          <p>Chưa chọn đề thi hoặc đề thi không thuộc quyền truy cập của bạn.</p>
           <Link href="/teacher/exams/create" className="btn-primary">
             <Plus className="w-4 h-4" />
             <span>Tạo đề thi mới</span>
           </Link>
         </div>
+      ) : editor.exam.canEdit === false ? (
+        <section className="surface-card p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-lg font-bold text-ink tabular-nums">
+              Danh sách câu hỏi ({editor.exam.questions.length} câu — chỉ đọc)
+            </h2>
+            <button
+              type="button"
+              disabled={editor.cloningExam}
+              onClick={editor.handleCloneExam}
+              className="btn-secondary !min-h-9 !py-1.5 !px-3.5 text-xs"
+            >
+              <CopyPlus className="w-3.5 h-3.5 text-copper shrink-0" />
+              <span>{editor.cloningExam ? "Đang nhân bản..." : "Nhân bản để chỉnh sửa"}</span>
+            </button>
+          </div>
+          {editor.exam.questions.length === 0 ? (
+            <p className="text-sm text-ink-secondary">Đề thi này chưa có câu hỏi nào.</p>
+          ) : (
+            <div className="divide-y divide-line">
+              {editor.exam.questions.map((q) => (
+                <div key={q.id} className="py-4 space-y-2 text-sm">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-0.5 rounded-lg bg-accent-soft text-accent-ink text-xs font-semibold tabular-nums">
+                      Câu {q.orderIndex}
+                    </span>
+                    <span className="text-xs text-ink-secondary font-medium tabular-nums">
+                      Phần {q.partNumber} ·{" "}
+                      {q.type === "MULTIPLE_CHOICE"
+                        ? "Trắc nghiệm"
+                        : q.type === "TRUE_FALSE_GROUP"
+                        ? "Đúng/Sai"
+                        : "Trả lời ngắn"}
+                    </span>
+                  </div>
+                  <div className="text-ink leading-relaxed overflow-x-auto">
+                    <ChemFormula content={q.stem} />
+                  </div>
+                  {q.type === "MULTIPLE_CHOICE" && q.options && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-ink-secondary">
+                      {(["A", "B", "C", "D"] as const).map((key) => (
+                        <div
+                          key={key}
+                          className={`px-2.5 py-1.5 rounded-lg border ${
+                            q.correctOption === key
+                              ? "bg-success-soft border-success/30 text-success-ink font-semibold"
+                              : "bg-subtle/50 border-line"
+                          }`}
+                        >
+                          <span className="font-semibold mr-1">{key}.</span>
+                          <ChemFormula content={q.options?.[key] || ""} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {q.type === "TRUE_FALSE_GROUP" && q.statements && (
+                    <div className="space-y-1 text-xs text-ink-secondary">
+                      {q.statements.map((st) => (
+                        <div key={st.key} className="flex items-start gap-2">
+                          <span className="font-semibold text-ink shrink-0">
+                            {st.key}) [{st.isTrue ? "Đúng" : "Sai"}]
+                          </span>
+                          <ChemFormula content={st.text} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {q.type === "SHORT_ANSWER" && (
+                    <div className="text-xs font-semibold text-copper-ink tabular-nums">
+                      Đáp số: {q.shortAnswerValue} {q.shortAnswerUnit} (±
+                      {q.shortAnswerTolerance ?? 0.05})
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* LEFT: QUESTION BANK LIST (5 COLS) */}

@@ -9,6 +9,8 @@ import {
   deleteExamQuestion,
   formatQuestionForEditor,
   loadAuthorizedExam,
+  loadReadableExamForTeacher,
+  resolveExamVisibility,
 } from "./_helpers";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +21,7 @@ function getErrorMessage(error: unknown): string {
 
 /**
  * GET /api/teacher/exams/[id]
- * Lấy chi tiết đề thi và toàn bộ câu hỏi cho chủ sở hữu (TEACHER) hoặc ADMIN
+ * Lấy chi tiết đề thi và toàn bộ câu hỏi cho chủ sở hữu, ADMIN hoặc giáo viên xem đề nội bộ Tổ Hóa / công khai
  */
 export async function GET(
   req: NextRequest,
@@ -33,10 +35,10 @@ export async function GET(
   const { id } = await params;
 
   try {
-    const res = await loadAuthorizedExam(id, auth.user);
+    const res = await loadReadableExamForTeacher(id, auth.user);
     if (!res.ok) return res.response;
 
-    const { exam } = res;
+    const { exam, canEdit } = res;
     return NextResponse.json({
       ok: true,
       exam: {
@@ -49,6 +51,10 @@ export async function GET(
         durationMinutes: exam.durationMinutes,
         totalScore: exam.totalScore,
         isPublished: exam.isPublished,
+        isDepartmentShared: exam.isDepartmentShared,
+        visibility: resolveExamVisibility(exam),
+        canEdit,
+        canClone: true,
         isAiGenerated: exam.isAiGenerated,
         createdById: exam.createdById,
         createdBy: exam.createdBy,
@@ -147,19 +153,27 @@ export async function PATCH(
       data: metadataResult.data,
     });
 
+    const visibilityChanged =
+      body.isPublished !== undefined || body.isDepartmentShared !== undefined;
+    const visibilityMessage = updatedExam.isPublished
+      ? `Đã công khai đề thi "${updatedExam.title}" cho học sinh luyện thi.`
+      : updatedExam.isDepartmentShared
+      ? `Đã chia sẻ đề thi "${updatedExam.title}" nội bộ Tổ Hóa (ẩn với học sinh).`
+      : `Đã chuyển đề thi "${updatedExam.title}" về chế độ riêng tư.`;
+
     return NextResponse.json({
       ok: true,
       exam: {
         ...updatedExam,
+        visibility: resolveExamVisibility(updatedExam),
+        canEdit: true,
+        canClone: true,
         questionCount: exam._count.questions,
         createdAt: updatedExam.createdAt.toISOString(),
       },
-      message:
-        body.isPublished !== undefined
-          ? updatedExam.isPublished
-            ? `Đã xuất bản đề thi "${updatedExam.title}" thành công.`
-            : `Đã chuyển đề thi "${updatedExam.title}" về trạng thái nháp.`
-          : `Đã cập nhật thông tin đề thi "${updatedExam.title}".`,
+      message: visibilityChanged
+        ? visibilityMessage
+        : `Đã cập nhật thông tin đề thi "${updatedExam.title}".`,
     });
   } catch (error: unknown) {
     reportServerException(error, { route: "PATCH /api/teacher/exams/[id]" });

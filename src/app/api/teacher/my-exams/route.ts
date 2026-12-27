@@ -7,9 +7,20 @@ import { createExamWithUniqueCode, isPrismaExamCodeConflict } from "@/lib/exam-c
 
 export const dynamic = "force-dynamic";
 
+type ExamVisibility = "PUBLIC" | "DEPARTMENT" | "PRIVATE";
+
+function resolveExamVisibility(exam: {
+  isPublished: boolean;
+  isDepartmentShared: boolean;
+}): ExamVisibility {
+  if (exam.isPublished) return "PUBLIC";
+  if (exam.isDepartmentShared) return "DEPARTMENT";
+  return "PRIVATE";
+}
+
 /**
  * GET /api/teacher/my-exams
- * Lấy danh sách đề thi do giáo viên hiện tại tạo (hoặc toàn bộ nếu ADMIN)
+ * Lấy danh sách đề thi giáo viên được phép xem: đề của mình, kho nội bộ Tổ Hóa và đề công khai (hoặc toàn bộ nếu ADMIN)
  */
 export async function GET(req: NextRequest) {
   const auth = await requireAuthenticatedApi(req, ["TEACHER", "ADMIN"]);
@@ -25,10 +36,17 @@ export async function GET(req: NextRequest) {
         : {
             OR: [
               { createdById: auth.user.id },
+              { isDepartmentShared: true },
               { isPublished: true },
             ],
           },
       include: {
+        createdBy: {
+          select: {
+            id: true,
+            fullName: true,
+          },
+        },
         _count: {
           select: {
             questions: true,
@@ -37,28 +55,37 @@ export async function GET(req: NextRequest) {
         },
       },
       orderBy: { createdAt: "desc" },
-      take: isAdmin ? 100 : 50,
+      take: 100,
     });
 
     return NextResponse.json({
       ok: true,
-      exams: exams.map((ex) => ({
-        id: ex.id,
-        code: ex.code,
-        title: ex.title,
-        description: ex.description,
-        grade: ex.grade,
-        textbookSeries: ex.textbookSeries,
-        durationMinutes: ex.durationMinutes,
-        totalScore: ex.totalScore,
-        isPublished: ex.isPublished,
-        isAiGenerated: ex.isAiGenerated,
-        isMine: isAdmin || ex.createdById === auth.user.id,
-        canEdit: isAdmin || ex.createdById === auth.user.id,
-        questionCount: ex._count.questions,
-        submissionCount: ex._count.submissions,
-        createdAt: ex.createdAt.toISOString(),
-      })),
+      exams: exams.map((ex) => {
+        const canEdit = isAdmin || ex.createdById === auth.user.id;
+        return {
+          id: ex.id,
+          code: ex.code,
+          title: ex.title,
+          description: ex.description,
+          grade: ex.grade,
+          textbookSeries: ex.textbookSeries,
+          durationMinutes: ex.durationMinutes,
+          totalScore: ex.totalScore,
+          isPublished: ex.isPublished,
+          isDepartmentShared: ex.isDepartmentShared,
+          visibility: resolveExamVisibility(ex),
+          isAiGenerated: ex.isAiGenerated,
+          createdBy: ex.createdBy
+            ? { id: ex.createdBy.id, fullName: ex.createdBy.fullName }
+            : null,
+          isMine: canEdit,
+          canEdit,
+          canClone: true,
+          questionCount: ex._count.questions,
+          submissionCount: ex._count.submissions,
+          createdAt: ex.createdAt.toISOString(),
+        };
+      }),
     });
   } catch (err: unknown) {
     reportServerException(err, { route: "GET /api/teacher/my-exams" });
@@ -102,11 +129,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (body.isPublished === true) {
+    if (body.isPublished === true || body.isDepartmentShared === true) {
       return NextResponse.json(
         {
           ok: false,
-          error: "Không thể xuất bản ngay đề thi 0 câu hỏi. Hãy tạo bản nháp và thêm câu hỏi trước.",
+          error: "Không thể công khai hoặc chia sẻ nội bộ đề thi 0 câu hỏi. Hãy tạo bản nháp và thêm câu hỏi trước.",
         },
         { status: 400 }
       );
@@ -132,6 +159,7 @@ export async function POST(req: NextRequest) {
               textbookSeries,
               durationMinutes,
               isPublished: false,
+              isDepartmentShared: false,
               isAiGenerated: false,
               createdById: auth.user.id,
             },

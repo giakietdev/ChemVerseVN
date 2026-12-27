@@ -180,6 +180,7 @@ export async function GET(
           classCode: classroom.classCode,
           grade: classroom.grade,
           textbookSeries: classroom.textbookSeries,
+          isJoinLocked: classroom.isJoinLocked,
           teacherName: classroom.teacher.fullName,
         },
         myMembership: {
@@ -253,6 +254,8 @@ export async function GET(
         dueDate: a.dueDate.toISOString(),
         allowLateSubmission: a.allowLateSubmission,
         showAnswerAfterSubmit: a.showAnswerAfterSubmit,
+        shuffleQuestions: a.shuffleQuestions ?? true,
+        shuffleOptions: a.shuffleOptions ?? true,
         maxAttempts,
         gradingMethod: a.gradingMethod ?? "HIGHEST",
         myAttemptsCount: attemptsCount,
@@ -301,6 +304,7 @@ export async function GET(
         teacherName: classroom.teacher.fullName,
         teacher: classroom.teacher,
         isActive: classroom.isActive,
+        isJoinLocked: classroom.isJoinLocked,
         createdAt: classroom.createdAt.toISOString(),
       },
       myMembership: myMembership
@@ -421,6 +425,9 @@ export async function PATCH(
     if (typeof body.isActive === "boolean") {
       updateData.isActive = body.isActive;
     }
+    if (typeof body.isJoinLocked === "boolean") {
+      updateData.isJoinLocked = body.isJoinLocked;
+    }
     if (body.regenerateClassCode === true) {
       updateData.classCode = await generateUniqueClassCode();
     }
@@ -430,10 +437,17 @@ export async function PATCH(
       data: updateData,
     });
 
+    const isLockOnlyUpdate =
+      typeof body.isJoinLocked === "boolean" && Object.keys(updateData).length === 1;
+
     return NextResponse.json({
       ok: true,
       classroom: updated,
-      message: "Cập nhật thông tin lớp học thành công.",
+      message: isLockOnlyUpdate
+        ? updated.isJoinLocked
+          ? "Đã khóa mã tham gia lớp học."
+          : "Đã mở khóa mã tham gia lớp học."
+        : "Cập nhật thông tin lớp học thành công.",
     });
   } catch (error: unknown) {
     reportServerException(error, { route: "PATCH /api/classrooms/[id]" });

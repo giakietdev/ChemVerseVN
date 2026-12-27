@@ -5,15 +5,20 @@ import Link from "next/link";
 import {
   AlertTriangle,
   CheckCircle2,
+  CopyPlus,
   ExternalLink,
+  Eye,
   FlaskConical,
   Globe,
   Lock,
+  RefreshCw,
   Save,
+  Users,
 } from "lucide-react";
 import type {
   ExamDetail,
   ExamSummary,
+  ExamVisibility,
   StatusMessage,
   TextbookSeries,
 } from "./types";
@@ -33,8 +38,50 @@ interface ExamMetadataSectionProps {
   metaDuration: number;
   onMetaDurationChange: (value: number) => void;
   savingMeta: boolean;
+  savingVisibility: boolean;
+  cloningExam: boolean;
   onSaveExamMeta: (e: React.FormEvent) => void;
-  onTogglePublish: () => void;
+  onChangeVisibility: (visibility: ExamVisibility) => void;
+  onCloneExam: () => void;
+}
+
+const VISIBILITY_OPTIONS: Array<{
+  value: ExamVisibility;
+  label: string;
+  description: string;
+  icon: "PRIVATE" | "DEPARTMENT" | "PUBLIC";
+}> = [
+  {
+    value: "PRIVATE",
+    label: "Riêng tư",
+    description: "Chỉ mình bạn thấy và chỉnh sửa.",
+    icon: "PRIVATE",
+  },
+  {
+    value: "DEPARTMENT",
+    label: "Chia sẻ nội bộ Tổ Hóa — ẩn với học sinh",
+    description: "Giáo viên cùng trường được xem, giao lớp và nhân bản.",
+    icon: "DEPARTMENT",
+  },
+  {
+    value: "PUBLIC",
+    label: "Công khai cho học sinh luyện thi",
+    description: "Hiển thị trong kho luyện thi công khai của học sinh.",
+    icon: "PUBLIC",
+  },
+];
+
+function getExamVisibility(exam: ExamDetail): ExamVisibility {
+  if (exam.visibility) return exam.visibility;
+  if (exam.isPublished) return "PUBLIC";
+  if (exam.isDepartmentShared) return "DEPARTMENT";
+  return "PRIVATE";
+}
+
+function VisibilityIcon({ icon }: { icon: "PRIVATE" | "DEPARTMENT" | "PUBLIC" }) {
+  if (icon === "PUBLIC") return <Globe className="w-4 h-4 shrink-0" />;
+  if (icon === "DEPARTMENT") return <Users className="w-4 h-4 shrink-0" />;
+  return <Lock className="w-4 h-4 shrink-0" />;
 }
 
 export function ExamMetadataSection({
@@ -52,9 +99,15 @@ export function ExamMetadataSection({
   metaDuration,
   onMetaDurationChange,
   savingMeta,
+  savingVisibility,
+  cloningExam,
   onSaveExamMeta,
-  onTogglePublish,
+  onChangeVisibility,
+  onCloneExam,
 }: ExamMetadataSectionProps) {
+  const canEdit = exam ? exam.canEdit !== false : false;
+  const currentVisibility = exam ? getExamVisibility(exam) : "PRIVATE";
+
   return (
     <section className="surface-card p-6 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -70,7 +123,7 @@ export function ExamMetadataSection({
 
         <div className="w-full sm:w-80 space-y-1.5">
           <label className="text-sm font-medium text-ink block">
-            Chọn đề thi cần biên tập
+            Chọn đề thi cần xem hoặc biên tập
           </label>
           <select
             value={selectedExamId}
@@ -78,11 +131,15 @@ export function ExamMetadataSection({
             className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink focus:border-accent focus:outline-none transition-colors"
           >
             <option value="">-- Chọn đề thi --</option>
-            {examsList.map((ex) => (
-              <option key={ex.id} value={ex.id}>
-                [{ex.code}] {ex.title} ({ex.questionCount} câu)
-              </option>
-            ))}
+            {examsList.map((ex) => {
+              const tag =
+                ex.canEdit === false ? "Chỉ đọc" : ex.visibility === "DEPARTMENT" ? "Tổ Hóa" : null;
+              return (
+                <option key={ex.id} value={ex.id}>
+                  [{ex.code}] {ex.title} ({ex.questionCount} câu{tag ? ` · ${tag}` : ""})
+                </option>
+              );
+            })}
           </select>
         </div>
       </div>
@@ -104,29 +161,62 @@ export function ExamMetadataSection({
         </div>
       )}
 
+      {exam && !canEdit && (
+        <div className="p-4 rounded-2xl bg-copper-soft border border-copper/30 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3 text-sm text-copper-ink max-w-2xl">
+            <Eye className="w-5 h-5 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-semibold">
+                Chế độ chỉ đọc — đề chia sẻ từ{" "}
+                {exam.createdBy?.fullName || "giáo viên khác"}
+              </div>
+              <p className="text-xs text-ink-secondary">
+                Bạn không thể sửa trực tiếp đề gốc của đồng nghiệp. Hãy nhân bản để tạo một bản sao riêng và tự do chỉnh sửa câu hỏi.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={cloningExam}
+            onClick={onCloneExam}
+            className="btn-primary !min-h-10 !py-2 text-sm shrink-0"
+          >
+            {cloningExam ? (
+              <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+            ) : (
+              <CopyPlus className="w-4 h-4 shrink-0" />
+            )}
+            <span>{cloningExam ? "Đang nhân bản..." : "Nhân bản để chỉnh sửa"}</span>
+          </button>
+        </div>
+      )}
+
       {exam && (
         <form
           onSubmit={onSaveExamMeta}
-          className="pt-5 border-t border-line space-y-4 text-sm"
+          className="pt-5 border-t border-line space-y-5 text-sm"
         >
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
             <div className="md:col-span-4 space-y-1.5">
               <label className="text-sm font-medium text-ink block">
-                Tiêu đề đề thi (<span className="font-code text-accent-ink">{exam.code}</span>)
+                Tiêu đề đề thi (
+                <span className="font-code text-accent-ink">{exam.code}</span>)
               </label>
               <input
                 type="text"
                 value={metaTitle}
+                disabled={!canEdit}
                 onChange={(e) => onMetaTitleChange(e.target.value)}
-                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink focus:border-accent focus:outline-none transition-colors"
+                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink focus:border-accent focus:outline-none transition-colors disabled:bg-subtle disabled:text-ink-secondary"
               />
             </div>
             <div className="md:col-span-2 space-y-1.5">
               <label className="text-sm font-medium text-ink block">Khối lớp</label>
               <select
                 value={metaGrade}
+                disabled={!canEdit}
                 onChange={(e) => onMetaGradeChange(Number(e.target.value))}
-                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink focus:border-accent focus:outline-none transition-colors"
+                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink focus:border-accent focus:outline-none transition-colors disabled:bg-subtle disabled:text-ink-secondary"
               >
                 <option value={12}>Lớp 12</option>
                 <option value={11}>Lớp 11</option>
@@ -137,8 +227,9 @@ export function ExamMetadataSection({
               <label className="text-sm font-medium text-ink block">Bộ sách</label>
               <select
                 value={metaSeries}
+                disabled={!canEdit}
                 onChange={(e) => onMetaSeriesChange(e.target.value as TextbookSeries)}
-                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink focus:border-accent focus:outline-none transition-colors"
+                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink focus:border-accent focus:outline-none transition-colors disabled:bg-subtle disabled:text-ink-secondary"
               >
                 <option value="KNTT">KNTT</option>
                 <option value="CTST">CTST</option>
@@ -146,93 +237,135 @@ export function ExamMetadataSection({
               </select>
             </div>
             <div className="md:col-span-2 space-y-1.5">
-              <label className="text-sm font-medium text-ink block">Thời lượng (phút)</label>
+              <label className="text-sm font-medium text-ink block">
+                Thời lượng (phút)
+              </label>
               <input
                 type="number"
                 min={1}
                 max={300}
                 value={metaDuration}
+                disabled={!canEdit}
                 onChange={(e) => onMetaDurationChange(Number(e.target.value))}
-                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink tabular-nums focus:border-accent focus:outline-none transition-colors"
+                className="w-full h-10 px-3 rounded-xl bg-surface border border-line-strong text-sm text-ink tabular-nums focus:border-accent focus:outline-none transition-colors disabled:bg-subtle disabled:text-ink-secondary"
               />
             </div>
             <div className="md:col-span-2 flex items-center gap-2">
-              <button
-                type="submit"
-                disabled={savingMeta}
-                className="btn-secondary w-full !min-h-10 !py-2 !px-3 text-sm"
-              >
-                <Save className="w-4 h-4 text-accent shrink-0" />
-                <span>{savingMeta ? "Đang lưu..." : "Lưu đề"}</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <div className="flex flex-wrap items-center gap-3">
-              <span
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
-                  exam.isPublished
-                    ? "bg-success-soft text-success-ink border-success/30"
-                    : "bg-warning-soft text-warning-ink border-warning/30"
-                }`}
-              >
-                {exam.isPublished ? (
-                  <>
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>Đang công khai</span>
-                  </>
-                ) : (
-                  <>
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>Bản nháp (chưa công khai)</span>
-                  </>
-                )}
-              </span>
-              <span className="text-sm text-ink-secondary">
-                Tổng số câu hiện tại:{" "}
-                <strong className="text-ink font-semibold tabular-nums">
-                  {exam.questions.length}
-                </strong>{" "}
-                câu
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={onTogglePublish}
-                className={
-                  exam.isPublished
-                    ? "h-10 px-4 rounded-xl bg-warning-soft hover:bg-warning/15 border border-warning/30 text-warning-ink font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                    : exam.questions.length === 0
-                    ? "h-10 px-4 rounded-xl bg-subtle text-ink-muted border border-line font-semibold text-sm inline-flex items-center gap-1.5 cursor-not-allowed"
-                    : "btn-primary !min-h-10 !py-2 text-sm"
-                }
-              >
-                {exam.isPublished ? (
-                  <>
-                    <Lock className="w-4 h-4" />
-                    <span>Thu hồi về nháp</span>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Xuất bản đề thi</span>
-                  </>
-                )}
-              </button>
-
-              {exam.isPublished && (
+              {canEdit ? (
+                <button
+                  type="submit"
+                  disabled={savingMeta}
+                  className="btn-secondary w-full !min-h-10 !py-2 !px-3 text-sm"
+                >
+                  <Save className="w-4 h-4 text-accent shrink-0" />
+                  <span>{savingMeta ? "Đang lưu..." : "Lưu đề"}</span>
+                </button>
+              ) : (
                 <Link
                   href={`/student/exam/${exam.id}`}
                   target="_blank"
-                  className="btn-secondary !min-h-10 !py-2 !px-3.5 text-sm"
+                  className="btn-secondary w-full !min-h-10 !py-2 !px-3 text-sm"
                 >
-                  <span>Xem thử phòng thi</span>
-                  <ExternalLink className="w-4 h-4 text-accent" />
+                  <span>Xem thử</span>
+                  <ExternalLink className="w-4 h-4 text-accent shrink-0" />
                 </Link>
               )}
+            </div>
+          </div>
+
+          {/* 3-mode visibility control */}
+          <div className="space-y-3 pt-2 border-t border-line">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-sm font-semibold text-ink">
+                  Phạm vi chia sẻ đề thi
+                </div>
+                <div className="text-xs text-ink-secondary tabular-nums">
+                  Tổng số câu hiện tại:{" "}
+                  <strong className="text-ink font-semibold">
+                    {exam.questions.length}
+                  </strong>{" "}
+                  câu
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {canEdit && (
+                  <button
+                    type="button"
+                    disabled={cloningExam}
+                    onClick={onCloneExam}
+                    className="btn-secondary !min-h-9 !py-1.5 !px-3 text-xs"
+                  >
+                    {cloningExam ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <CopyPlus className="w-3.5 h-3.5 text-copper shrink-0" />
+                    )}
+                    <span>{cloningExam ? "Đang nhân bản..." : "Nhân bản đề"}</span>
+                  </button>
+                )}
+
+                {exam.isPublished && canEdit && (
+                  <Link
+                    href={`/student/exam/${exam.id}`}
+                    target="_blank"
+                    className="btn-secondary !min-h-9 !py-1.5 !px-3 text-xs"
+                  >
+                    <span>Xem thử phòng thi</span>
+                    <ExternalLink className="w-3.5 h-3.5 text-accent shrink-0" />
+                  </Link>
+                )}
+              </div>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="Chọn phạm vi chia sẻ đề thi"
+              className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
+            >
+              {VISIBILITY_OPTIONS.map((opt) => {
+                const isSelected = currentVisibility === opt.value;
+                const blockedEmpty =
+                  opt.value !== "PRIVATE" && exam.questions.length === 0;
+                const isDisabled = !canEdit || savingVisibility || blockedEmpty;
+
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    disabled={isDisabled}
+                    onClick={() => onChangeVisibility(opt.value)}
+                    className={`p-3.5 rounded-xl border text-left transition-colors flex items-start gap-2.5 ${
+                      isSelected
+                        ? opt.value === "PUBLIC"
+                          ? "bg-success-soft border-success/40 text-success-ink"
+                          : opt.value === "DEPARTMENT"
+                          ? "bg-copper-soft border-copper/40 text-copper-ink"
+                          : "bg-accent-soft border-accent/40 text-accent-ink"
+                        : "bg-subtle/50 border-line text-ink hover:border-line-strong"
+                    } ${
+                      isDisabled
+                        ? "opacity-65 cursor-not-allowed"
+                        : "cursor-pointer"
+                    }`}
+                  >
+                    <span className="mt-0.5">
+                      <VisibilityIcon icon={opt.icon} />
+                    </span>
+                    <span className="space-y-0.5 min-w-0">
+                      <span className="block text-sm font-semibold leading-snug">
+                        {opt.label}
+                      </span>
+                      <span className="block text-xs text-ink-secondary leading-relaxed">
+                        {opt.description}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </form>

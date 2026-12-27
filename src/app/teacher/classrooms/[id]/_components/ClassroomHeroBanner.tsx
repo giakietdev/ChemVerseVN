@@ -1,27 +1,93 @@
 "use client";
 
 import React from "react";
-import { Check, Copy, Download, Sparkles } from "lucide-react";
+import { Check, Copy, Download, Lock, Sparkles, Unlock } from "lucide-react";
 import type { ClassroomInfo, GradebookData } from "../_types";
 
 interface ClassroomHeroBannerProps {
   classroom: ClassroomInfo;
   gradebook?: GradebookData;
   copiedCode: boolean;
+  togglingJoinLock: boolean;
   onCopyCode: () => void;
+  onToggleJoinLock: () => void;
   onDownloadCsv: () => void;
   onOpenAiAdvisor: () => void;
+}
+
+function JoinLockStatusBadge({ isJoinLocked }: { isJoinLocked: boolean }) {
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
+        isJoinLocked
+          ? "bg-warning-soft text-warning-ink border-warning/30"
+          : "bg-success-soft text-success-ink border-success/30"
+      }`}
+    >
+      {isJoinLocked ? (
+        <Lock className="w-3.5 h-3.5 shrink-0" />
+      ) : (
+        <Unlock className="w-3.5 h-3.5 shrink-0" />
+      )}
+      <span>{isJoinLocked ? "Đã khóa mã" : "Đang mở mã"}</span>
+    </span>
+  );
+}
+
+function JoinLockActionButton({
+  isJoinLocked,
+  togglingJoinLock,
+  onToggleJoinLock,
+}: {
+  isJoinLocked: boolean;
+  togglingJoinLock: boolean;
+  onToggleJoinLock: () => void;
+}) {
+  const label = togglingJoinLock
+    ? "Đang cập nhật..."
+    : isJoinLocked
+    ? "Mở khóa mã lớp"
+    : "Khóa mã lớp";
+
+  return (
+    <button
+      type="button"
+      disabled={togglingJoinLock}
+      onClick={onToggleJoinLock}
+      className={`btn-secondary text-sm ${
+        isJoinLocked
+          ? "!border-warning/40 !text-warning-ink hover:!bg-warning-soft"
+          : ""
+      }`}
+      title={
+        isJoinLocked
+          ? "Mở lại mã lớp để nhận thêm học sinh mới"
+          : "Khóa mã lớp sau khi đã đủ sĩ số"
+      }
+    >
+      {isJoinLocked ? (
+        <Unlock className="w-4 h-4 text-warning shrink-0" />
+      ) : (
+        <Lock className="w-4 h-4 text-ink-muted shrink-0" />
+      )}
+      <span>{label}</span>
+    </button>
+  );
 }
 
 export function ClassroomHeroBanner({
   classroom,
   gradebook,
   copiedCode,
+  togglingJoinLock,
   onCopyCode,
+  onToggleJoinLock,
   onDownloadCsv,
   onOpenAiAdvisor,
 }: ClassroomHeroBannerProps) {
   const pendingCount = gradebook?.pendingMembersCount || 0;
+  const isJoinLocked = Boolean(classroom.isJoinLocked);
+  const avgScoreText = gradebook?.classAverageScore?.toFixed(2) || "0.00";
 
   return (
     <section className="surface-card p-6 sm:p-8 space-y-6">
@@ -34,6 +100,9 @@ export function ClassroomHeroBanner({
                 {classroom.classCode}
               </span>
             </span>
+
+            <JoinLockStatusBadge isJoinLocked={isJoinLocked} />
+
             <span className="px-2.5 py-1 rounded-full bg-subtle text-ink-secondary text-xs font-medium tabular-nums">
               Khối {classroom.grade} · Bộ sách {classroom.textbookSeries}
             </span>
@@ -54,7 +123,7 @@ export function ClassroomHeroBanner({
           </p>
         </div>
 
-        {/* Actions: Copy Code, Export CSV & AI Advisor */}
+        {/* Actions: Copy Code, Toggle Join Lock, Export CSV & AI Advisor */}
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -80,6 +149,12 @@ export function ClassroomHeroBanner({
               )}
             </span>
           </button>
+
+          <JoinLockActionButton
+            isJoinLocked={isJoinLocked}
+            togglingJoinLock={togglingJoinLock}
+            onToggleJoinLock={onToggleJoinLock}
+          />
 
           <button
             type="button"
@@ -130,7 +205,7 @@ export function ClassroomHeroBanner({
             Điểm trung bình lớp
           </span>
           <strong className="font-display text-xl font-bold text-accent-ink tabular-nums mt-1 block">
-            {gradebook?.classAverageScore?.toFixed(2) || "0.00"} / 10
+            {avgScoreText} / 10
           </strong>
         </div>
 

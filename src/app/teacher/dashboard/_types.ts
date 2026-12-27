@@ -198,6 +198,8 @@ export interface GeneratedExamState {
   savedExam?: { id: string; code: string };
 }
 
+export type ExamVisibility = "PUBLIC" | "DEPARTMENT" | "PRIVATE";
+
 export interface TeacherExamSummary {
   id: string;
   code: string;
@@ -207,7 +209,13 @@ export interface TeacherExamSummary {
   durationMinutes: number;
   questionCount: number;
   submissionCount: number;
+  isPublished?: boolean;
+  isDepartmentShared?: boolean;
+  visibility?: ExamVisibility;
+  createdBy?: { id: string; fullName: string } | null;
   isMine?: boolean;
+  canEdit?: boolean;
+  canClone?: boolean;
 }
 
 export interface PublishedExamSummary {

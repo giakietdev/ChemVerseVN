@@ -50,7 +50,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { membership, alreadyMember } = await prisma.$transaction(async (tx) => {
+    const joinResult = await prisma.$transaction(async (tx) => {
       const existing = await tx.classroomMember.findUnique({
         where: {
           classroomId_studentId: {
@@ -60,7 +60,11 @@ export async function POST(req: NextRequest) {
         },
       });
       if (existing) {
-        return { membership: existing, alreadyMember: true };
+        return { kind: "ALREADY_MEMBER" as const, membership: existing };
+      }
+
+      if (classroom.isJoinLocked) {
+        return { kind: "LOCKED" as const, membership: null };
       }
 
       // BẢO MẬT: Chống Mass Assignment / Self-Approval. Mọi yêu cầu tham gia lớp của học sinh luôn là PENDING
@@ -71,8 +75,22 @@ export async function POST(req: NextRequest) {
           status: "PENDING",
         },
       });
-      return { membership: created, alreadyMember: false };
+      return { kind: "CREATED" as const, membership: created };
     });
+
+    if (joinResult.kind === "LOCKED") {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "CLASSROOM_JOIN_LOCKED",
+          error: "Giáo viên đã khóa mã tham gia của lớp này sau khi đủ sĩ số.",
+        },
+        { status: 403 }
+      );
+    }
+
+    const membership = joinResult.membership;
+    const alreadyMember = joinResult.kind === "ALREADY_MEMBER";
 
     if (alreadyMember) {
       return NextResponse.json({

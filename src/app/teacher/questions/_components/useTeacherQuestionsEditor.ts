@@ -7,6 +7,7 @@ import {
   getErrorMessage,
   type ExamDetail,
   type ExamSummary,
+  type ExamVisibility,
   type OptionKey,
   type PartFilter,
   type QuestionItem,
@@ -36,6 +37,8 @@ export function useTeacherQuestionsEditor() {
   const [metaDuration, setMetaDuration] = useState<number>(50);
   const [metaDesc, setMetaDesc] = useState("");
   const [savingMeta, setSavingMeta] = useState(false);
+  const [savingVisibility, setSavingVisibility] = useState(false);
+  const [cloningExam, setCloningExam] = useState(false);
 
   // Banner / Toast
   const [statusMsg, setStatusMsg] = useState<StatusMessage | null>(null);
@@ -91,29 +94,32 @@ export function useTeacherQuestionsEditor() {
     resetQuestionForm(maxOrder + 1);
   }, [exam, resetQuestionForm]);
 
-  // Load editable exams for selector
+  // Load readable exams (own + department shared + public) for selector
+  const refreshExamsList = useCallback(async () => {
+    const res = await fetch("/api/teacher/my-exams", { cache: "no-store" });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      error?: string;
+      exams?: ExamSummary[];
+    };
+    if (!res.ok || !json?.ok) {
+      throw new Error(json?.error || "Không thể tải danh sách đề thi.");
+    }
+    const allExams = json.exams || [];
+    setExamsList(allExams);
+    return allExams;
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch("/api/teacher/my-exams", { cache: "no-store" });
-        const json = (await res.json()) as {
-          ok?: boolean;
-          error?: string;
-          exams?: ExamSummary[];
-        };
+        const allExams = await refreshExamsList();
         if (cancelled) return;
-        if (!res.ok || !json?.ok) {
-          setStatusMsg({
-            type: "error",
-            text: json?.error || "Không thể tải danh sách đề thi.",
-          });
-          return;
-        }
-        const editable = (json.exams || []).filter((e) => e.canEdit || e.isMine);
-        setExamsList(editable);
-        if (!queryExamId && editable.length > 0) {
-          setSelectedExamId((prev) => prev || editable[0].id);
+        const firstEditable = allExams.find((e) => e.canEdit || e.isMine);
+        const defaultExam = firstEditable || allExams[0];
+        if (!queryExamId && defaultExam) {
+          setSelectedExamId((prev) => prev || defaultExam.id);
         }
       } catch (err: unknown) {
         if (!cancelled) {
@@ -127,7 +133,7 @@ export function useTeacherQuestionsEditor() {
     return () => {
       cancelled = true;
     };
-  }, [queryExamId]);
+  }, [queryExamId, refreshExamsList]);
 
   useEffect(() => {
     if (queryExamId) {
@@ -229,37 +235,136 @@ export function useTeacherQuestionsEditor() {
     }
   };
 
-  const handleTogglePublish = async () => {
-    if (!exam) return;
-    if (!exam.isPublished && exam.questions.length === 0) {
+  const handleChangeVisibility = async (nextVisibility: ExamVisibility) => {
+    if (!exam || exam.canEdit === false) return;
+
+    const currentVisibility: ExamVisibility = exam.isPublished
+      ? "PUBLIC"
+      : exam.isDepartmentShared
+      ? "DEPARTMENT"
+      : "PRIVATE";
+    if (nextVisibility === currentVisibility) return;
+
+    if (
+      (nextVisibility === "PUBLIC" || nextVisibility === "DEPARTMENT") &&
+      exam.questions.length === 0
+    ) {
       setStatusMsg({
         type: "error",
-        text: "Không thể xuất bản đề thi khi chưa có câu hỏi nào. Hãy thêm ít nhất 1 câu hỏi.",
+        text:
+          nextVisibility === "PUBLIC"
+            ? "Không thể công khai đề thi khi chưa có câu hỏi nào. Hãy thêm ít nhất 1 câu hỏi."
+            : "Không thể chia sẻ nội bộ Tổ Hóa khi chưa có câu hỏi nào. Hãy thêm ít nhất 1 câu hỏi.",
       });
       return;
     }
+
+    const payload =
+      nextVisibility === "PUBLIC"
+        ? { isPublished: true, isDepartmentShared: false }
+        : nextVisibility === "DEPARTMENT"
+        ? { isPublished: false, isDepartmentShared: true }
+        : { isPublished: false, isDepartmentShared: false };
+
+    setSavingVisibility(true);
     setStatusMsg(null);
     try {
       const res = await fetch(`/api/teacher/exams/${exam.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isPublished: !exam.isPublished }),
+        body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: string; message?: string };
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+      };
       if (!res.ok || !json.ok) {
         setStatusMsg({
           type: "error",
-          text: json.error || "Không thể đổi trạng thái xuất bản.",
+          text: json.error || "Không thể đổi chế độ hiển thị đề thi.",
         });
         return;
       }
-      setExam((prev) => (prev ? { ...prev, isPublished: !prev.isPublished } : prev));
+      setExam((prev) =>
+        prev
+          ? {
+              ...prev,
+              isPublished: payload.isPublished,
+              isDepartmentShared: payload.isDepartmentShared,
+              visibility: nextVisibility,
+            }
+          : prev
+      );
+      setExamsList((prev) =>
+        prev.map((item) =>
+          item.id === exam.id
+            ? {
+                ...item,
+                isPublished: payload.isPublished,
+                isDepartmentShared: payload.isDepartmentShared,
+                visibility: nextVisibility,
+              }
+            : item
+        )
+      );
       setStatusMsg({
         type: "success",
-        text: json.message || "Đã cập nhật trạng thái xuất bản.",
+        text: json.message || "Đã cập nhật chế độ hiển thị đề thi.",
       });
     } catch (err: unknown) {
       setStatusMsg({ type: "error", text: "Lỗi kết nối: " + getErrorMessage(err) });
+    } finally {
+      setSavingVisibility(false);
+    }
+  };
+
+  const handleTogglePublish = async () => {
+    if (!exam) return;
+    await handleChangeVisibility(exam.isPublished ? "PRIVATE" : "PUBLIC");
+  };
+
+  const handleCloneExam = async () => {
+    if (!exam) return;
+    setCloningExam(true);
+    setStatusMsg(null);
+    try {
+      const res = await fetch(`/api/teacher/exams/${exam.id}/clone`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        editQuestionsUrl?: string;
+        exam?: { id: string };
+      };
+      if (!res.ok || !json.ok || !json.exam?.id) {
+        setStatusMsg({
+          type: "error",
+          text: json.error || "Không thể nhân bản đề thi.",
+        });
+        return;
+      }
+      try {
+        await refreshExamsList();
+      } catch {
+        // Non-blocking refresh
+      }
+      setSelectedExamId(json.exam.id);
+      router.replace(
+        json.editQuestionsUrl || `/teacher/questions?examId=${encodeURIComponent(json.exam.id)}`
+      );
+      setStatusMsg({
+        type: "success",
+        text: json.message || "Đã nhân bản đề thi thành bản nháp riêng của bạn.",
+      });
+    } catch (err: unknown) {
+      setStatusMsg({ type: "error", text: "Lỗi kết nối: " + getErrorMessage(err) });
+    } finally {
+      setCloningExam(false);
     }
   };
 
@@ -415,6 +520,8 @@ export function useTeacherQuestionsEditor() {
     metaDuration,
     setMetaDuration,
     savingMeta,
+    savingVisibility,
+    cloningExam,
     statusMsg,
     editingQuestionId,
     qType,
@@ -446,7 +553,9 @@ export function useTeacherQuestionsEditor() {
     resetToNextQuestion,
     handleSelectExamChange,
     handleSaveExamMeta,
+    handleChangeVisibility,
     handleTogglePublish,
+    handleCloneExam,
     handleStartEditQuestion,
     handleSaveQuestion,
     handleDeleteQuestion,

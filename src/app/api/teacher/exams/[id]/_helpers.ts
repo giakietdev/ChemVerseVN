@@ -8,6 +8,39 @@ export type AuthorizedUser = {
   role: string;
 };
 
+export type ExamVisibility = "PUBLIC" | "DEPARTMENT" | "PRIVATE";
+
+export function resolveExamVisibility(exam: {
+  isPublished: boolean;
+  isDepartmentShared: boolean;
+}): ExamVisibility {
+  if (exam.isPublished) return "PUBLIC";
+  if (exam.isDepartmentShared) return "DEPARTMENT";
+  return "PRIVATE";
+}
+
+export function canTeacherEditExam(
+  user: AuthorizedUser,
+  exam: { createdById: string | null }
+): boolean {
+  return user.role === "ADMIN" || exam.createdById === user.id;
+}
+
+export function canTeacherReadExam(
+  user: AuthorizedUser,
+  exam: {
+    createdById: string | null;
+    isPublished: boolean;
+    isDepartmentShared: boolean;
+  }
+): boolean {
+  if (canTeacherEditExam(user, exam)) return true;
+  if (user.role === "TEACHER" && (exam.isDepartmentShared || exam.isPublished)) {
+    return true;
+  }
+  return false;
+}
+
 export interface QuestionPayloadData {
   type: QuestionType;
   partNumber: number;
@@ -68,20 +101,22 @@ interface QuestionBaseFields {
 
 type BuildResult = { ok: true; data: QuestionPayloadData } | { ok: false; error: string };
 
-export async function loadAuthorizedExam(examId: string, user: AuthorizedUser) {
+const EXAM_WITH_QUESTIONS_INCLUDE = {
+  createdBy: {
+    select: { id: true, fullName: true, email: true, role: true },
+  },
+  questions: {
+    orderBy: [{ partNumber: "asc" as const }, { orderIndex: "asc" as const }],
+  },
+  _count: {
+    select: { questions: true, submissions: true },
+  },
+};
+
+export async function loadReadableExamForTeacher(examId: string, user: AuthorizedUser) {
   const exam = await prisma.exam.findUnique({
     where: { id: examId },
-    include: {
-      createdBy: {
-        select: { id: true, fullName: true, email: true, role: true },
-      },
-      questions: {
-        orderBy: [{ partNumber: "asc" }, { orderIndex: "asc" }],
-      },
-      _count: {
-        select: { questions: true, submissions: true },
-      },
-    },
+    include: EXAM_WITH_QUESTIONS_INCLUDE,
   });
 
   if (!exam) {
@@ -91,11 +126,41 @@ export async function loadAuthorizedExam(examId: string, user: AuthorizedUser) {
     };
   }
 
-  if (user.role !== "ADMIN" && exam.createdById !== user.id) {
+  if (!canTeacherReadExam(user, exam)) {
     return {
       ok: false as const,
       response: NextResponse.json(
-        { ok: false, error: "Bạn chỉ có quyền xem hoặc chỉnh sửa đề thi do chính mình tạo." },
+        { ok: false, error: "Bạn không có quyền xem đề thi riêng tư của giáo viên khác." },
+        { status: 403 }
+      ),
+    };
+  }
+
+  return {
+    ok: true as const,
+    exam,
+    canEdit: canTeacherEditExam(user, exam),
+  };
+}
+
+export async function loadAuthorizedExam(examId: string, user: AuthorizedUser) {
+  const exam = await prisma.exam.findUnique({
+    where: { id: examId },
+    include: EXAM_WITH_QUESTIONS_INCLUDE,
+  });
+
+  if (!exam) {
+    return {
+      ok: false as const,
+      response: NextResponse.json({ ok: false, error: "Không tìm thấy đề thi." }, { status: 404 }),
+    };
+  }
+
+  if (!canTeacherEditExam(user, exam)) {
+    return {
+      ok: false as const,
+      response: NextResponse.json(
+        { ok: false, error: "Bạn chỉ có quyền chỉnh sửa đề thi do chính mình tạo." },
         { status: 403 }
       ),
     };
@@ -415,11 +480,22 @@ export function buildExamMetadataUpdate(
     updateData.isPublished = nextPublished;
   }
 
+  if (body.isDepartmentShared !== undefined) {
+    const nextDepartmentShared = Boolean(body.isDepartmentShared);
+    if (nextDepartmentShared && questionCount === 0) {
+      return {
+        ok: false,
+        error: "Không thể chia sẻ nội bộ Tổ Hóa đề thi khi chưa có câu hỏi nào (0 câu hỏi).",
+      };
+    }
+    updateData.isDepartmentShared = nextDepartmentShared;
+  }
+
   return { ok: true, data: updateData };
 }
 
 export async function deleteExamQuestion(
-  exam: { id: string; isPublished: boolean },
+  exam: { id: string; isPublished: boolean; isDepartmentShared?: boolean },
   questionId: string
 ): Promise<NextResponse> {
   const result = await prisma.$transaction(async (tx) => {
@@ -430,8 +506,11 @@ export async function deleteExamQuestion(
 
     await tx.question.delete({ where: { id: targetQuestion.id } });
     const remainingCount = await tx.question.count({ where: { examId: exam.id } });
-    if (remainingCount === 0 && exam.isPublished) {
-      await tx.exam.update({ where: { id: exam.id }, data: { isPublished: false } });
+    if (remainingCount === 0 && (exam.isPublished || exam.isDepartmentShared)) {
+      await tx.exam.update({
+        where: { id: exam.id },
+        data: { isPublished: false, isDepartmentShared: false },
+      });
     }
     return { deletedQuestionId: targetQuestion.id, remainingCount };
   });

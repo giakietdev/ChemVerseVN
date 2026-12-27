@@ -43,9 +43,16 @@ export async function GET(req: NextRequest) {
       });
 
       const availableExams = await prisma.exam.findMany({
-        where: {
-          OR: [{ createdById: auth.user.id }, { isPublished: true }],
-        },
+        where:
+          auth.user.role === "ADMIN"
+            ? {}
+            : {
+                OR: [
+                  { createdById: auth.user.id },
+                  { isDepartmentShared: true },
+                  { isPublished: true },
+                ],
+              },
         select: {
           id: true,
           code: true,
@@ -55,6 +62,8 @@ export async function GET(req: NextRequest) {
           durationMinutes: true,
           totalScore: true,
           createdAt: true,
+          isPublished: true,
+          isDepartmentShared: true,
           isAiGenerated: true,
           createdById: true,
           _count: { select: { questions: true } },
@@ -78,6 +87,7 @@ export async function GET(req: NextRequest) {
             teacherId: c.teacherId,
             teacher: c.teacher,
             isActive: c.isActive,
+            isJoinLocked: c.isJoinLocked,
             createdAt: c.createdAt.toISOString(),
             stats: {
               totalMembers: c.members.length,
@@ -98,6 +108,8 @@ export async function GET(req: NextRequest) {
           totalScore: e.totalScore,
           questionCount: e._count.questions,
           createdAt: e.createdAt.toISOString(),
+          isPublished: e.isPublished,
+          isDepartmentShared: e.isDepartmentShared,
           isAiGenerated: e.isAiGenerated,
           isMine: e.createdById === auth.user.id,
         })),
@@ -145,6 +157,7 @@ export async function GET(req: NextRequest) {
         textbookSeries: m.classroom.textbookSeries,
         description: m.classroom.description,
         isActive: m.classroom.isActive,
+        isJoinLocked: m.classroom.isJoinLocked,
         createdAt: m.classroom.createdAt.toISOString(),
         teacher: m.classroom.teacher,
         stats: {
@@ -242,6 +255,17 @@ export async function POST(req: NextRequest) {
               ? `Bạn đã là thành viên chính thức của lớp "${classroom.name}".`
               : `Yêu cầu tham gia lớp "${classroom.name}" của bạn đã được ghi nhận.`,
         });
+      }
+
+      if (classroom.isJoinLocked) {
+        return NextResponse.json(
+          {
+            ok: false,
+            code: "CLASSROOM_JOIN_LOCKED",
+            error: "Giáo viên đã khóa mã tham gia của lớp này sau khi đủ sĩ số.",
+          },
+          { status: 403 }
+        );
       }
 
       // BẢO MẬT: Học sinh đăng ký tham gia lớp luôn luôn ở trạng thái PENDING chờ giáo viên duyệt

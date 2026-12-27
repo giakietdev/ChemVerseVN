@@ -11,6 +11,7 @@ import type {
   ProctorSession,
   ToastState,
 } from "./_types";
+import { getErrorMessage } from "./_utils";
 import { useClassroomData } from "./_hooks/useClassroomData";
 import { useClassroomAi } from "./_hooks/useClassroomAi";
 import { useProctoring } from "./_hooks/useProctoring";
@@ -29,38 +30,21 @@ import { ProctorWarningModal } from "./_components/ProctorWarningModal";
 const DEFAULT_WARNING_MESSAGE =
   "Thầy cô đang quan sát! Đề nghị em tập trung làm bài, không chuyển tab hay nhìn ra ngoài.";
 
-function ClassroomToast({
-  toast,
-  onDismiss,
-}: {
-  toast: ToastState | null;
-  onDismiss: () => void;
-}) {
+function ClassroomToast({ toast, onDismiss }: { toast: ToastState | null; onDismiss: () => void }) {
   if (!toast) return null;
   const isError = toast.tone === "error";
-
   return (
     <div
       role="status"
       className={`p-4 rounded-2xl text-sm font-medium flex items-center justify-between gap-3 border ${
-        isError
-          ? "bg-phenol-soft border-phenol/30 text-phenol-ink"
-          : "bg-success-soft border-success/30 text-success-ink"
+        isError ? "bg-phenol-soft border-phenol/30 text-phenol-ink" : "bg-success-soft border-success/30 text-success-ink"
       }`}
     >
       <div className="flex items-center gap-2.5">
-        {isError ? (
-          <AlertTriangle className="w-4 h-4 text-phenol shrink-0" />
-        ) : (
-          <CheckCircle2 className="w-4 h-4 text-success shrink-0" />
-        )}
+        {isError ? <AlertTriangle className="w-4 h-4 text-phenol shrink-0" /> : <CheckCircle2 className="w-4 h-4 text-success shrink-0" />}
         <span>{toast.message}</span>
       </div>
-      <button
-        type="button"
-        onClick={onDismiss}
-        className="text-ink-secondary hover:text-ink text-xs font-semibold cursor-pointer transition-colors shrink-0"
-      >
+      <button type="button" onClick={onDismiss} className="text-ink-secondary hover:text-ink text-xs font-semibold cursor-pointer transition-colors shrink-0">
         Đóng
       </button>
     </div>
@@ -73,6 +57,10 @@ interface ClassroomTabContentProps {
   detailData: ClassroomDetailData | null;
   ai: ReturnType<typeof useClassroomAi>;
   proctor: ReturnType<typeof useProctoring>;
+  copiedCode: boolean;
+  togglingJoinLock: boolean;
+  onCopyCode: () => void;
+  onToggleJoinLock: () => void;
   onRefresh: () => Promise<void>;
   showToast: (message: string, tone?: ToastState["tone"]) => void;
   onOpenAssignModal: () => void;
@@ -81,47 +69,24 @@ interface ClassroomTabContentProps {
   onOpenWarningModal: (session: ProctorSession) => void;
 }
 
-function unpackClassroomDetail(
-  detailData: ClassroomDetailData | null,
-  classroomId: string
-) {
-  if (!detailData) {
-    return {
-      resolvedClassroomId: classroomId,
-      classroomName: undefined,
-      announcements: [],
-      assignments: [],
-      members: [],
-      gradebook: undefined,
-      misconceptions: [],
-      pendingMembersCount: 0,
-    };
-  }
+function unpackClassroomLists(detailData: ClassroomDetailData | null, classroomId: string) {
+  const cls = detailData?.classroom;
+  const gradebook = detailData?.gradebook;
   return {
-    resolvedClassroomId: detailData.classroom?.id ?? classroomId,
-    classroomName: detailData.classroom?.name,
-    announcements: detailData.announcements ?? [],
-    assignments: detailData.assignments ?? [],
-    members: detailData.members ?? [],
-    gradebook: detailData.gradebook,
-    misconceptions: detailData.misconceptions ?? [],
-    pendingMembersCount: detailData.gradebook?.pendingMembersCount ?? 0,
+    cls,
+    resolvedClassroomId: cls?.id ?? classroomId,
+    announcements: detailData?.announcements ?? [],
+    assignments: detailData?.assignments ?? [],
+    members: detailData?.members ?? [],
+    gradebook,
+    misconceptions: detailData?.misconceptions ?? [],
+    pendingMembersCount: gradebook?.pendingMembersCount ?? 0,
   };
 }
 
-function ClassroomTabContent({
-  activeTab,
-  classroomId,
-  detailData,
-  ai,
-  proctor,
-  onRefresh,
-  showToast,
-  onOpenAssignModal,
-  onEditAssignment,
-  onDownloadCsv,
-  onOpenWarningModal,
-}: ClassroomTabContentProps) {
+function ClassroomTabContent(props: ClassroomTabContentProps) {
+  const { activeTab, classroomId, detailData, ai, proctor } = props;
+
   if (activeTab === "PROCTOR") {
     return (
       <ProctorTab
@@ -137,24 +102,22 @@ function ClassroomTabContent({
         onRefresh={() => void proctor.fetchProctorSessions(true)}
         onClearSessions={() => void proctor.handleClearProctorSessions()}
         onSelectDetail={proctor.setSelectedSessionForDetail}
-        onOpenWarning={onOpenWarningModal}
-        onForceSubmit={(sessionId, studentName) =>
-          void proctor.handleForceSubmit(sessionId, studentName)
-        }
+        onOpenWarning={props.onOpenWarningModal}
+        onForceSubmit={(sessionId, studentName) => void proctor.handleForceSubmit(sessionId, studentName)}
       />
     );
   }
 
-  const unpacked = unpackClassroomDetail(detailData, classroomId);
+  const data = unpackClassroomLists(detailData, classroomId);
 
   if (activeTab === "GRADEBOOK") {
-    if (!unpacked.gradebook) return null;
+    if (!data.gradebook) return null;
     return (
       <GradebookTab
-        classroomName={unpacked.classroomName}
-        gradebook={unpacked.gradebook}
-        misconceptions={unpacked.misconceptions}
-        onDownloadCsv={onDownloadCsv}
+        classroomName={data.cls?.name}
+        gradebook={data.gradebook}
+        misconceptions={data.misconceptions}
+        onDownloadCsv={props.onDownloadCsv}
         aiOpen={ai.open}
         onToggleAiOpen={() => ai.setOpen((v) => !v)}
         aiMessages={ai.messages}
@@ -173,9 +136,9 @@ function ClassroomTabContent({
     return (
       <StreamTab
         classroomId={classroomId}
-        announcements={unpacked.announcements}
-        onRefresh={onRefresh}
-        showToast={showToast}
+        announcements={data.announcements}
+        onRefresh={props.onRefresh}
+        showToast={props.showToast}
       />
     );
   }
@@ -184,12 +147,12 @@ function ClassroomTabContent({
     return (
       <AssignmentsTab
         classroomId={classroomId}
-        resolvedClassroomId={unpacked.resolvedClassroomId}
-        assignments={unpacked.assignments}
-        onOpenAssignModal={onOpenAssignModal}
-        onEditAssignment={onEditAssignment}
-        onRefresh={onRefresh}
-        showToast={showToast}
+        resolvedClassroomId={data.resolvedClassroomId}
+        assignments={data.assignments}
+        onOpenAssignModal={props.onOpenAssignModal}
+        onEditAssignment={props.onEditAssignment}
+        onRefresh={props.onRefresh}
+        showToast={props.showToast}
       />
     );
   }
@@ -197,10 +160,16 @@ function ClassroomTabContent({
   return (
     <MembersTab
       classroomId={classroomId}
-      members={unpacked.members}
-      pendingMembersCount={unpacked.pendingMembersCount}
-      onRefresh={onRefresh}
-      showToast={showToast}
+      classCode={data.cls?.classCode}
+      isJoinLocked={Boolean(data.cls?.isJoinLocked)}
+      copiedCode={props.copiedCode}
+      togglingJoinLock={props.togglingJoinLock}
+      members={data.members}
+      pendingMembersCount={data.pendingMembersCount}
+      onCopyCode={props.onCopyCode}
+      onToggleJoinLock={props.onToggleJoinLock}
+      onRefresh={props.onRefresh}
+      showToast={props.showToast}
     />
   );
 }
@@ -219,54 +188,38 @@ interface ClassroomModalsProps {
   onOpenWarningModal: (session: ProctorSession) => void;
 }
 
-function ClassroomModals({
-  classroomId,
-  classroomName,
-  availableExams,
-  showAssignModal,
-  editingAssignment,
-  proctor,
-  onCloseAssignModal,
-  onCloseEditModal,
-  onRefresh,
-  showToast,
-  onOpenWarningModal,
-}: ClassroomModalsProps) {
+function ClassroomModals(p: ClassroomModalsProps) {
+  const { proctor } = p;
   return (
     <>
-      {showAssignModal && (
+      {p.showAssignModal && (
         <AssignExamModal
-          classroomId={classroomId}
-          classroomName={classroomName}
-          availableExams={availableExams}
-          onClose={onCloseAssignModal}
-          onAssigned={onRefresh}
-          showToast={showToast}
+          classroomId={p.classroomId}
+          classroomName={p.classroomName}
+          availableExams={p.availableExams}
+          onClose={p.onCloseAssignModal}
+          onAssigned={p.onRefresh}
+          showToast={p.showToast}
         />
       )}
-
-      {editingAssignment && (
+      {p.editingAssignment && (
         <EditAssignmentModal
-          classroomId={classroomId}
-          assignment={editingAssignment}
-          onClose={onCloseEditModal}
-          onUpdated={onRefresh}
-          showToast={showToast}
+          classroomId={p.classroomId}
+          assignment={p.editingAssignment}
+          onClose={p.onCloseEditModal}
+          onUpdated={p.onRefresh}
+          showToast={p.showToast}
         />
       )}
-
       {proctor.selectedSessionForDetail && (
         <ProctorDetailModal
           session={proctor.selectedSessionForDetail}
           disqualifying={proctor.disqualifying}
           onClose={() => proctor.setSelectedSessionForDetail(null)}
-          onOpenWarning={onOpenWarningModal}
-          onForceSubmit={(sessionId, studentName) =>
-            void proctor.handleForceSubmit(sessionId, studentName)
-          }
+          onOpenWarning={p.onOpenWarningModal}
+          onForceSubmit={(sessionId, studentName) => void proctor.handleForceSubmit(sessionId, studentName)}
         />
       )}
-
       {proctor.warningModalSession && (
         <ProctorWarningModal
           session={proctor.warningModalSession}
@@ -277,9 +230,7 @@ function ClassroomModals({
             proctor.setWarningModalSession(null);
             proctor.setCustomWarningMessage("");
           }}
-          onSend={(sessionId, message) =>
-            void proctor.handleSendWarning(sessionId, message)
-          }
+          onSend={(sessionId, message) => void proctor.handleSendWarning(sessionId, message)}
         />
       )}
     </>
@@ -292,32 +243,19 @@ export default function TeacherClassroomDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
-
   const [activeTab, setActiveTab] = useState<ClassroomTab>("STREAM");
   const [copiedCode, setCopiedCode] = useState(false);
+  const [togglingJoinLock, setTogglingJoinLock] = useState(false);
   const [showAssignModal, setShowAssignModal] = useState(false);
-  const [editingAssignment, setEditingAssignment] =
-    useState<ClassroomAssignment | null>(null);
+  const [editingAssignment, setEditingAssignment] = useState<ClassroomAssignment | null>(null);
 
-  const {
-    detailData,
-    availableExams,
-    loading,
-    toast,
-    showToast,
-    dismissToast,
-    fetchClassroom,
-  } = useClassroomData(id);
+  const { detailData, availableExams, loading, toast, showToast, dismissToast, fetchClassroom } =
+    useClassroomData(id);
 
   const cls = detailData?.classroom;
   const gradebook = detailData?.gradebook;
-
   const ai = useClassroomAi(id, cls?.name);
-  const proctor = useProctoring({
-    classroomId: id,
-    activeTab,
-    showToast,
-  });
+  const proctor = useProctoring({ classroomId: id, activeTab, showToast });
 
   const handleCopyCode = useCallback(() => {
     if (!cls?.classCode) return;
@@ -325,6 +263,33 @@ export default function TeacherClassroomDetailPage({
     setCopiedCode(true);
     setTimeout(() => setCopiedCode(false), 2000);
   }, [cls?.classCode]);
+
+  const handleToggleJoinLock = useCallback(async () => {
+    if (!cls) return;
+    const nextLocked = !Boolean(cls.isJoinLocked);
+    setTogglingJoinLock(true);
+    try {
+      const res = await fetch(`/api/classrooms/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isJoinLocked: nextLocked }),
+      });
+      const json = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (res.ok && json.ok) {
+        showToast(
+          json.message ||
+            (nextLocked ? "Đã khóa mã tham gia lớp học." : "Đã mở khóa mã tham gia lớp học.")
+        );
+        await fetchClassroom();
+      } else {
+        showToast(json.error || "Không thể thay đổi trạng thái khóa mã lớp.", "error");
+      }
+    } catch (err: unknown) {
+      showToast(getErrorMessage(err, "Lỗi kết nối khi cập nhật khóa mã lớp."), "error");
+    } finally {
+      setTogglingJoinLock(false);
+    }
+  }, [cls, fetchClassroom, id, showToast]);
 
   const handleDownloadCsv = useCallback(() => {
     window.open(`/api/classrooms/${id}/gradebook?format=csv`, "_blank");
@@ -356,7 +321,6 @@ export default function TeacherClassroomDetailPage({
     <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-8 pb-24 space-y-6">
       <ClassroomToast toast={toast} onDismiss={dismissToast} />
 
-      {/* Navigation Breadcrumb */}
       <div className="flex items-center justify-between">
         <Link
           href="/teacher/classrooms"
@@ -367,19 +331,19 @@ export default function TeacherClassroomDetailPage({
         </Link>
       </div>
 
-      {/* CLASSROOM HERO BANNER */}
       {cls && (
         <ClassroomHeroBanner
           classroom={cls}
           gradebook={gradebook}
           copiedCode={copiedCode}
+          togglingJoinLock={togglingJoinLock}
           onCopyCode={handleCopyCode}
+          onToggleJoinLock={() => void handleToggleJoinLock()}
           onDownloadCsv={handleDownloadCsv}
           onOpenAiAdvisor={handleOpenAiAdvisor}
         />
       )}
 
-      {/* MAIN TABS */}
       <section className="space-y-6 min-w-0">
         <ClassroomTabsNav
           activeTab={activeTab}
@@ -397,6 +361,10 @@ export default function TeacherClassroomDetailPage({
           detailData={detailData}
           ai={ai}
           proctor={proctor}
+          copiedCode={copiedCode}
+          togglingJoinLock={togglingJoinLock}
+          onCopyCode={handleCopyCode}
+          onToggleJoinLock={() => void handleToggleJoinLock()}
           onRefresh={fetchClassroom}
           showToast={showToast}
           onOpenAssignModal={() => setShowAssignModal(true)}

@@ -41,12 +41,19 @@ export interface QuestionItem {
   commonMisconception: string | null;
 }
 
+export type ExamVisibility = "PUBLIC" | "DEPARTMENT" | "PRIVATE";
+
 export interface ExamSummary {
   id: string;
   code: string;
   title: string;
   questionCount: number;
+  isPublished?: boolean;
+  isDepartmentShared?: boolean;
+  visibility?: ExamVisibility;
+  createdBy?: { id: string; fullName: string } | null;
   canEdit?: boolean;
+  canClone?: boolean;
   isMine?: boolean;
 }
 
@@ -59,6 +66,11 @@ export interface ExamDetail {
   textbookSeries: TextbookSeries;
   durationMinutes: number;
   isPublished: boolean;
+  isDepartmentShared?: boolean;
+  visibility?: ExamVisibility;
+  canEdit?: boolean;
+  canClone?: boolean;
+  createdBy?: { id: string; fullName: string } | null;
   questionCount: number;
   questions: QuestionItem[];
 }

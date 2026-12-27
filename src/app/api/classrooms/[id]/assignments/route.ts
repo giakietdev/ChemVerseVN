@@ -22,6 +22,8 @@ function formatAssignmentForList(
     dueDate: Date;
     allowLateSubmission: boolean;
     showAnswerAfterSubmit: boolean;
+    shuffleQuestions?: boolean;
+    shuffleOptions?: boolean;
     maxAttempts: number | null;
     gradingMethod: string | null;
     createdAt: Date;
@@ -61,6 +63,8 @@ function formatAssignmentForList(
     dueDate: a.dueDate.toISOString(),
     allowLateSubmission: a.allowLateSubmission,
     showAnswerAfterSubmit: a.showAnswerAfterSubmit,
+    shuffleQuestions: a.shuffleQuestions ?? true,
+    shuffleOptions: a.shuffleOptions ?? true,
     maxAttempts,
     gradingMethod: a.gradingMethod ?? "HIGHEST",
     createdAt: a.createdAt.toISOString(),
@@ -202,6 +206,8 @@ function parseAssignmentCreateInput(
         dueDate: Date;
         allowLateSubmission: boolean;
         showAnswerAfterSubmit: boolean;
+        shuffleQuestions: boolean;
+        shuffleOptions: boolean;
         maxAttempts: number;
         gradingMethod: "HIGHEST" | "LATEST";
       };
@@ -246,6 +252,19 @@ function parseAssignmentCreateInput(
     maxAttempts = parsedAttempts;
   }
 
+  if (body.shuffleQuestions !== undefined && typeof body.shuffleQuestions !== "boolean") {
+    return {
+      ok: false,
+      error: "Cấu hình trộn câu hỏi (shuffleQuestions) phải là giá trị boolean.",
+    };
+  }
+  if (body.shuffleOptions !== undefined && typeof body.shuffleOptions !== "boolean") {
+    return {
+      ok: false,
+      error: "Cấu hình trộn đáp án (shuffleOptions) phải là giá trị boolean.",
+    };
+  }
+
   return {
     ok: true,
     data: {
@@ -257,6 +276,10 @@ function parseAssignmentCreateInput(
         typeof body.allowLateSubmission === "boolean" ? body.allowLateSubmission : true,
       showAnswerAfterSubmit:
         typeof body.showAnswerAfterSubmit === "boolean" ? body.showAnswerAfterSubmit : true,
+      shuffleQuestions:
+        typeof body.shuffleQuestions === "boolean" ? body.shuffleQuestions : true,
+      shuffleOptions:
+        typeof body.shuffleOptions === "boolean" ? body.shuffleOptions : true,
       maxAttempts,
       gradingMethod: body.gradingMethod === "LATEST" ? "LATEST" : "HIGHEST",
     },
@@ -322,6 +345,7 @@ export async function POST(
 
     if (
       auth.user.role !== "ADMIN" &&
+      !exam.isDepartmentShared &&
       !exam.isPublished &&
       exam.createdById !== auth.user.id
     ) {
@@ -371,6 +395,8 @@ export async function POST(
         dueDate: assignment.dueDate.toISOString(),
         allowLateSubmission: assignment.allowLateSubmission,
         showAnswerAfterSubmit: assignment.showAnswerAfterSubmit,
+        shuffleQuestions: assignment.shuffleQuestions,
+        shuffleOptions: assignment.shuffleOptions,
         maxAttempts: assignment.maxAttempts,
         gradingMethod: assignment.gradingMethod,
         createdAt: assignment.createdAt.toISOString(),
@@ -509,6 +535,8 @@ export async function PATCH(
       instructions,
       allowLateSubmission,
       showAnswerAfterSubmit,
+      shuffleQuestions,
+      shuffleOptions,
       maxAttempts,
       gradingMethod,
     } = body;
@@ -587,6 +615,24 @@ export async function PATCH(
     }
     if (typeof showAnswerAfterSubmit === "boolean") {
       updateData.showAnswerAfterSubmit = showAnswerAfterSubmit;
+    }
+    if (shuffleQuestions !== undefined) {
+      if (typeof shuffleQuestions !== "boolean") {
+        return NextResponse.json(
+          { ok: false, error: "Cấu hình trộn câu hỏi (shuffleQuestions) phải là giá trị boolean." },
+          { status: 400 }
+        );
+      }
+      updateData.shuffleQuestions = shuffleQuestions;
+    }
+    if (shuffleOptions !== undefined) {
+      if (typeof shuffleOptions !== "boolean") {
+        return NextResponse.json(
+          { ok: false, error: "Cấu hình trộn đáp án (shuffleOptions) phải là giá trị boolean." },
+          { status: 400 }
+        );
+      }
+      updateData.shuffleOptions = shuffleOptions;
     }
     if (maxAttempts !== undefined && maxAttempts !== null && maxAttempts !== "") {
       const parsedAttempts = Number(maxAttempts);

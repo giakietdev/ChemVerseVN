@@ -23,6 +23,7 @@ export interface ClassroomInfo {
   grade: number | string;
   textbookSeries: string;
   description?: string | null;
+  isJoinLocked?: boolean;
   teacher?: ClassroomTeacher | null;
 }
 
@@ -50,10 +51,14 @@ export interface ClassroomAssignment {
   dueDate: string;
   maxAttempts?: number;
   gradingMethod?: GradingMethod | string;
+  shuffleQuestions?: boolean;
+  shuffleOptions?: boolean;
   submittedStudentsCount: number;
   totalStudentsCount: number;
   exam?: ClassroomExamSummary | null;
 }
+
+export type AssignmentItem = ClassroomAssignment;
 
 export interface AvailableExam {
   id: string;
@@ -63,6 +68,8 @@ export interface AvailableExam {
   questionCount?: number;
   durationMinutes?: number;
   createdAt?: string | null;
+  isPublished?: boolean;
+  isDepartmentShared?: boolean;
   isAiGenerated?: boolean;
 }
 
