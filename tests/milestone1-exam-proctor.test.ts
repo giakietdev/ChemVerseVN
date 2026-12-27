@@ -312,7 +312,7 @@ test("Milestone 1 — Route Contracts, DISQUALIFIED Protection, AI Tutor Block &
     assert.match(submitSrc, /status:\s*413/);
     assert.match(submitSrc, /scopedAssignmentId\s*\?\?\s*"practice"/);
     assert.match(submitSrc, /status:\s*\{\s*notIn:\s*\["SUBMITTED",\s*"DISQUALIFIED"\]\s*\}/);
-    assert.match(submitSrc, /createdAt:\s*\{\s*gte:\s*new Date\(attemptStartedAt\.getTime\(\)\s*-\s*60_000\)\s*\}/);
+    assert.match(submitSrc, /OR:\s*\[\{\s*assignmentId:\s*scopedAssignmentId\s*\},\s*\{\s*assignmentId:\s*null\s*\}\]/);
     assert.match(submitSrc, /latestSnapshot:\s*null/);
     assert.match(submitSrc, /scheduleBackgroundTask\(\(\)\s*=>\s*deleteProctorSnapshots/);
   });
