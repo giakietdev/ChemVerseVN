@@ -7,6 +7,7 @@ import { serializeBoundedJson } from "@/lib/payload-bounds";
 import { deleteProctorSnapshots } from "@/lib/proctor-storage";
 import { calculateExamSubmitXp } from "@/lib/gamification";
 import { awardStudentXp } from "@/lib/gamification-server";
+import { recordExamSubmissionMistakes } from "@/lib/student-mistakes";
 import {
   gradeFullExam,
   sanitizeGradingResultForHiddenAnswers,
@@ -537,6 +538,27 @@ export async function POST(
       hasSubmitted: true,
       showAnswerAfterSubmit,
     });
+
+    if (auth.user.role === "STUDENT" && canViewAnswers && showAnswerAfterSubmit && !isDisqualified) {
+      try {
+        await recordExamSubmissionMistakes({
+          userId: auth.user.id,
+          examId: exam.id,
+          questions: exam.questions,
+          gradingResult: rawGradingResult,
+          canViewAnswers,
+          showAnswerAfterSubmit,
+          isDisqualified,
+          now,
+        });
+      } catch (mistakeError) {
+        logStructuredEvent("error", "student_exam_submit_mistake_sync_failed", {
+          submissionId: submission.id,
+          error: mistakeError instanceof Error ? mistakeError.message : String(mistakeError),
+        });
+      }
+    }
+
     const responseGradingResult = canViewAnswers
       ? rawGradingResult
       : sanitizeGradingResultForHiddenAnswers(rawGradingResult);
