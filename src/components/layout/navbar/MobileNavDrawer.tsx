@@ -3,6 +3,7 @@
 import React from "react";
 import Link from "next/link";
 import {
+  BookMarked,
   BookOpen,
   Bot,
   Box,
@@ -81,6 +82,7 @@ export function MobileNavDrawer({ user, onClose }: MobileNavDrawerProps) {
 
   const studyLinks: DrawerLink[] = [
     { href: "/student/exams", label: "Phòng thi 2025", icon: FileCheck2 },
+    { href: "/student/mistakes", label: "Kho lỗi sai", icon: BookMarked },
     { href: "/student/ai-tutor", label: "Gia sư AI", icon: Bot },
     { href: "/tools/periodic-table", label: "Bảng tuần hoàn", icon: TableProperties },
     { href: "/tools/chem-reference", label: "Bảng tính tan & dãy điện hóa", icon: Droplets },

@@ -13,6 +13,7 @@ import {
   Atom,
   GraduationCap,
   IdCard,
+  BookMarked,
   BookOpen,
   ChevronLeft,
   ChevronRight,
@@ -56,6 +57,11 @@ const STUDENT_NAV_ITEMS = [
     href: "/student/exams",
     label: "Thi thử 2025",
     icon: FileCheck2,
+  },
+  {
+    href: "/student/mistakes",
+    label: "Kho lỗi sai",
+    icon: BookMarked,
   },
   {
     href: "/student/virtual-lab",

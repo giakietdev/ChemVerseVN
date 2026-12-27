@@ -86,6 +86,9 @@ function getDailyCapForSource(sourceType: XpSourceType): number | null {
   if (sourceType === "CHEMBATTLE") {
     return DAILY_XP_CAPS.CHEMBATTLE;
   }
+  if (sourceType === "MISTAKE_BLITZ") {
+    return DAILY_XP_CAPS.MISTAKE_BLITZ;
+  }
   return null;
 }
 

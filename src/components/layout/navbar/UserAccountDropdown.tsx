@@ -3,6 +3,7 @@
 import React from "react";
 import Link from "next/link";
 import {
+  BookMarked,
   BookOpen,
   Box,
   ChevronDown,
@@ -67,6 +68,7 @@ export function UserAccountDropdown({
           { href: "/student/learn", label: "Lộ trình học", icon: BookOpen },
           { href: "/student/classrooms", label: "Lớp học", icon: GraduationCap },
           { href: "/student/exams", label: "Phòng thi 2025", icon: FileCheck2 },
+          { href: "/student/mistakes", label: "Kho lỗi sai", icon: BookMarked },
         ]
       : user.role === "TEACHER"
       ? [

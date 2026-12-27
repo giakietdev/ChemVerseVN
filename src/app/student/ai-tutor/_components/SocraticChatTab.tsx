@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useRef } from "react";
 import Link from "next/link";
 import {
   Send,
@@ -12,6 +12,11 @@ import {
   BookOpen,
 } from "lucide-react";
 import { ChemFormula } from "@/components/chem/ChemFormula";
+import {
+  ChemSymbolToolbar,
+  insertChemSymbolAtCaret,
+  type ChemSymbolButton,
+} from "@/components/chem/ChemSymbolToolbar";
 import {
   SCIENTIST_PERSONAS,
   PROMPT_CATEGORIES,
@@ -48,8 +53,18 @@ export function SocraticChatTab({
   onUserInputChange,
   onSendMessage,
 }: SocraticChatTabProps) {
+  const inputRef = useRef<HTMLInputElement>(null);
   const activeCategoryData =
     PROMPT_CATEGORIES.find((c) => c.id === selectedCategory) || PROMPT_CATEGORIES[0];
+
+  const handleInsertChemSymbol = (item: ChemSymbolButton) => {
+    insertChemSymbolAtCaret({
+      element: inputRef.current,
+      currentValue: userInput,
+      item,
+      onChange: onUserInputChange,
+    });
+  };
 
   return (
     <section className="space-y-4 animate-panel-in">
@@ -274,7 +289,12 @@ export function SocraticChatTab({
         </div>
 
         {/* Input Box */}
-        <div className="pt-4 border-t border-line">
+        <div className="pt-3 border-t border-line space-y-2.5">
+          <ChemSymbolToolbar
+            mode="unicode"
+            onInsert={handleInsertChemSymbol}
+            label="Chèn ký hiệu hóa học"
+          />
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -283,6 +303,7 @@ export function SocraticChatTab({
             className="flex items-center gap-2"
           >
             <input
+              ref={inputRef}
               type="text"
               placeholder="Hỏi về tính pH, thủy phân ester, pin điện hóa, cấu hình electron, bẫy đề thi..."
               aria-label="Nhập câu hỏi hóa học cho Gia sư AI"

@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { AnimatePresence, m } from "framer-motion";
 import {
+  BookMarked,
   Bot,
   Box,
   ChevronDown,
@@ -45,6 +46,7 @@ const LAB_ENTRIES: MenuEntry[] = [
 
 const STUDY_ENTRIES: MenuEntry[] = [
   { href: "/student/exams", title: "Phòng thi 2025", description: "Đề 3 phần theo cấu trúc Bộ GD&ĐT", icon: FileCheck2 },
+  { href: "/student/mistakes", title: "Kho lỗi sai", description: "Ôn lại câu sai và luyện Blitz 60s Đúng/Sai", icon: BookMarked },
   { href: "/student/ai-tutor", title: "Gia sư AI", description: "Gợi mở từng bước, không giải hộ", icon: Bot },
   { href: "/tools/periodic-table", title: "Bảng tuần hoàn", description: "118 nguyên tố, phát âm IUPAC", icon: TableProperties },
   { href: "/tools/chem-reference", title: "Bảng tính tan & dãy điện hóa", description: "Màu kết tủa, pin Galvani", icon: Droplets },
@@ -166,7 +168,8 @@ export function DesktopNavMenus({
   const starts = (prefix: string) => Boolean(pathname?.startsWith(prefix));
 
   const isLabActive = LAB_ENTRIES.some((entry) => starts(entry.href));
-  const isStudyActive = starts("/student/exams") || starts("/student/ai-tutor") || starts("/tools");
+  const isStudyActive =
+    STUDY_ENTRIES.some((entry) => starts(entry.href)) || starts("/tools");
 
   const primaryLink =
     user?.role === "ADMIN"

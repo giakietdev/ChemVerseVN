@@ -28,6 +28,7 @@ import {
 } from "@/lib/gamification";
 import { GamificationSection } from "./_components/GamificationSection";
 import { AuxiliaryToolsSection, QuickActionHub } from "./_components/QuickActionHub";
+import { TopicMasterySection } from "./_components/TopicMasterySection";
 
 interface StudentProfileResponse {
   ok: boolean;
@@ -355,6 +356,8 @@ function StudentDashboardContent() {
       )}
 
       <ChemicalRadarChart competencies={radarScores} />
+
+      <TopicMasterySection />
 
       <TitrationBuretteProgressBar
         answeredCount={latestSub ? Math.round((latestSub.totalScore / 10) * 28) : 0}

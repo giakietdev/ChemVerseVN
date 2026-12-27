@@ -261,7 +261,8 @@ export type XpSourceType =
   | "LESSON_COMPLETE"
   | "EXAM_SUBMIT"
   | "DAILY_QUEST"
-  | "CHEMBATTLE";
+  | "CHEMBATTLE"
+  | "MISTAKE_BLITZ";
 
 export const XP_REWARDS = {
   LESSON_COMPLETE: 60,
@@ -269,11 +270,14 @@ export const XP_REWARDS = {
   EXAM_SUBMIT_PER_POINT: 10,
   EXAM_SUBMIT_MAX: 150,
   CHEMBATTLE_MATCH_MAX: 120,
+  MISTAKE_BLITZ_PER_CORRECT: 4,
+  MISTAKE_BLITZ_MAX_SESSION: 40,
 } as const;
 
 export const DAILY_XP_CAPS = {
   EXAM_SUBMIT: 400,
   CHEMBATTLE: 300,
+  MISTAKE_BLITZ: 120,
 } as const;
 
 export interface ElementProgress {
@@ -398,6 +402,25 @@ export function calculateBattleXp(correctCount: number, maxCombo: number): numbe
   return Math.min(
     XP_REWARDS.CHEMBATTLE_MATCH_MAX,
     clampedCorrect * 10 + clampedCombo * 5
+  );
+}
+
+/**
+ * Tính XP cho phiên Blitz 60s sửa lỗi Đúng/Sai:
+ * 4 XP mỗi mệnh đề đúng + thưởng chuỗi combo (từ chuỗi 3 trở lên), trần 40 XP/phiên.
+ */
+export function calculateMistakeBlitzXp(correctCount: number, maxCombo: number): number {
+  const safeCorrect = Number.isFinite(correctCount) ? Math.floor(correctCount) : 0;
+  const safeCombo = Number.isFinite(maxCombo) ? Math.floor(maxCombo) : 0;
+  const clampedCorrect = Math.min(24, Math.max(0, safeCorrect));
+  if (clampedCorrect <= 0) {
+    return 0;
+  }
+  const effectiveCombo = Math.min(clampedCorrect, Math.max(0, safeCombo));
+  const comboBonus = effectiveCombo >= 3 ? Math.min(8, (effectiveCombo - 2) * 2) : 0;
+  return Math.min(
+    XP_REWARDS.MISTAKE_BLITZ_MAX_SESSION,
+    clampedCorrect * XP_REWARDS.MISTAKE_BLITZ_PER_CORRECT + comboBonus
   );
 }
 

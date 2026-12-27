@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   ArrowRight,
   Atom,
+  BookMarked,
   BookOpen,
   Bot,
   FileCheck2,
@@ -52,6 +53,13 @@ const QUICK_HUB_CARDS = [
     Icon: FileCheck2,
   },
   {
+    href: "/student/mistakes",
+    title: "Kho lỗi sai",
+    description: "Gom câu làm sai theo chuyên đề, luyện Blitz 60s Đúng/Sai và gỡ lỗi.",
+    iconBg: "bg-phenol-soft text-phenol-ink",
+    Icon: BookMarked,
+  },
+  {
     href: "/student/virtual-lab",
     title: "Phòng lab ảo",
     description: "Mô phỏng điện phân, pin Galvani, buret chuẩn độ và phản ứng kết tủa.",
@@ -71,7 +79,7 @@ export function QuickActionHub() {
   return (
     <section
       aria-label="Lối tắt chức năng học tập"
-      className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3.5"
+      className="grid grid-cols-2 sm:grid-cols-4 gap-3.5"
     >
       {QUICK_HUB_CARDS.map(({ href, title, description, iconBg, Icon }) => (
         <Link
