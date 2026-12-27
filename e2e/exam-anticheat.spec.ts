@@ -5,42 +5,67 @@ const EXAM_CODE = "THPT2025-HOA-001";
 const SEEDED_LESSON_SLUG =
   "ester-danh-phap-iupac-va-phan-ung-thuy-phan-lop-12";
 
-const SAMPLE_EXAM_ANSWERS = {
-  part1: {
-    "1": "A",
-    "2": "B",
-    "3": "C",
-    "4": "B",
-    "5": "B",
-    "6": "B",
-    "7": "B",
-    "8": "B",
-    "9": "B",
-    "10": "B",
-    "11": "C",
-    "12": "B",
-    "13": "B",
-    "14": "A",
-    "15": "A",
-    "16": "B",
-    "17": "A",
-    "18": "A",
-  },
-  part2: {
-    "19": { a: true, b: true, c: false, d: false },
-    "20": { a: true, b: false, c: true, d: true },
-    "21": { a: true, b: true, c: true, d: false },
-    "22": { a: true, b: false, c: true, d: true },
-  },
-  part3: {
-    "23": "10,25",
-    "24": "0,47",
-    "25": "4.6",
-    "26": "32,4",
-    "27": "12,5",
-    "28": "891",
-  },
-};
+interface LoadedExamQuestion {
+  id: string;
+  partNumber: number;
+  orderIndex: number;
+  stem: string;
+  options?: Record<string, string> | null;
+  correctOption: string | null;
+  shortAnswerValue: number | null;
+}
+
+const PART1_KNOWN_ANSWERS: Array<{ stemMatch: string; optionMatch: string }> = [
+  { stemMatch: "ngọn lửa màu vàng tươi", optionMatch: "Na (Sodium)" },
+  { stemMatch: "triglyceride", optionMatch: "Glycerol" },
+  { stemMatch: "nhiệt nhôm", optionMatch: "tỏa nhiệt mạnh" },
+];
+
+const PART3_KNOWN_ANSWERS: Array<{ stemMatch: string; answer: string }> = [
+  { stemMatch: "Ethyl ethanoate", answer: "10,25" },
+  { stemMatch: "Iron(II,III) oxide", answer: "0,47" },
+  { stemMatch: "Tristearin", answer: "4.6" },
+  { stemMatch: "Ethanal", answer: "32,4" },
+  { stemMatch: "16,0", answer: "12,5" },
+  { stemMatch: "Methane", answer: "891" },
+];
+
+/**
+ * Builds deterministic answers mapped to each question's displayed orderIndex
+ * and displayed option label so grading stays 100% deterministic even when
+ * per-attempt shuffleQuestions / shuffleOptions is enabled on the assignment.
+ */
+function buildShuffleAwareAnswers(questions: readonly LoadedExamQuestion[]) {
+  const part1: Record<string, string> = {};
+  const part2: Record<string, { a: boolean; b: boolean; c: boolean; d: boolean }> = {};
+  const part3: Record<string, string> = {};
+
+  for (const q of questions) {
+    const key = String(q.orderIndex);
+    if (q.partNumber === 1) {
+      let chosen = "A";
+      const known = PART1_KNOWN_ANSWERS.find((rule) => q.stem.includes(rule.stemMatch));
+      if (known && q.options) {
+        const matchedEntry = Object.entries(q.options).find(([, text]) =>
+          text.includes(known.optionMatch)
+        );
+        if (matchedEntry) {
+          chosen = matchedEntry[0];
+        }
+      }
+      part1[key] = chosen;
+    } else if (q.partNumber === 2) {
+      part2[key] = { a: true, b: true, c: false, d: false };
+    } else if (q.partNumber === 3) {
+      const known = PART3_KNOWN_ANSWERS.find((rule) => q.stem.includes(rule.stemMatch));
+      if (known) {
+        part3[key] = known.answer;
+      }
+    }
+  }
+
+  return { part1, part2, part3 };
+}
 
 async function fetchGamification(page: Page) {
   return page.evaluate(async () => {
@@ -71,12 +96,7 @@ async function openExamInTakingMode(page: Page, examCode: string) {
           code?: string;
           canViewAnswers?: boolean;
           attempt?: { id?: string; remainingSeconds?: number } | null;
-          questions?: Array<{
-            id: string;
-            partNumber: number;
-            correctOption: string | null;
-            shortAnswerValue: number | null;
-          }>;
+          questions?: LoadedExamQuestion[];
         };
       },
     };
@@ -100,10 +120,11 @@ async function callAiTutor(page: Page, payload: Record<string, unknown>) {
 async function submitExamAnswers(
   page: Page,
   examCode: string,
-  attemptId: string
+  attemptId: string,
+  answers: ReturnType<typeof buildShuffleAwareAnswers>
 ) {
   return page.evaluate(
-    async ({ code, activeAttemptId, answers }) => {
+    async ({ code, activeAttemptId, payloadAnswers }) => {
       const res = await fetch(
         `/api/student/exams/${encodeURIComponent(code)}/submit`,
         {
@@ -111,7 +132,7 @@ async function submitExamAnswers(
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             attemptId: activeAttemptId,
-            answers,
+            answers: payloadAnswers,
             violationsCount: 0,
             integrityScore: 100,
           }),
@@ -132,7 +153,7 @@ async function submitExamAnswers(
         },
       };
     },
-    { code: examCode, activeAttemptId: attemptId, answers: SAMPLE_EXAM_ANSWERS }
+    { code: examCode, activeAttemptId: attemptId, payloadAnswers: answers }
   );
 }
 
@@ -268,8 +289,14 @@ test.describe("Exam Anti-Cheat, Server Grading, Gamification XP & Lesson Progres
     expect(blockedChatRes.body.ok).toBe(false);
     expect(blockedChatRes.body.code).toBe("AI_TUTOR_BLOCKED_DURING_EXAM");
 
-    // 4. Submit answers across Parts I, II, III and verify server grading + XP award
-    const submitRes = await submitExamAnswers(page, EXAM_CODE, attempt.id!);
+    // 4. Submit answers across Parts I, II, III (mapped to displayed shuffled order) and verify server grading + XP award
+    const dynamicAnswers = buildShuffleAwareAnswers(loadedExam.questions!);
+    const submitRes = await submitExamAnswers(
+      page,
+      EXAM_CODE,
+      attempt.id!,
+      dynamicAnswers
+    );
     expect(submitRes.status).toBe(200);
     expect(submitRes.body.ok).toBe(true);
     expect(submitRes.body.submissionId).toBeTruthy();
